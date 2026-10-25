@@ -30,6 +30,8 @@ from .const import (
     CONF_OIL_FULL_DUTY_MLH,
     CONF_OIL_LOW_THRESHOLD_PERCENT,
     OIL_ESTIMATE_TYPES,
+    CONF_AIOT_NID,
+    CONF_AIOT_CODE,
     CONF_MOMENTARY_SECONDS,
     CONF_REFRESH_INTERVAL,
     BLE_REFRESH_INTERVAL_SECONDS,
@@ -94,7 +96,7 @@ SET_SCHEDULE_DEFAULTS = {
     "enabled": True,
 }
 
-SET_SCHEDULE_UNSUPPORTED = {DeviceType.SCENT_TECH, DeviceType.SCENTIMENT, DeviceType.AROMASOUND}
+SET_SCHEDULE_UNSUPPORTED = {DeviceType.SCENT_TECH, DeviceType.AROMA_IOT, DeviceType.SCENTIMENT, DeviceType.AROMASOUND}
 
 
 def _refresh_interval(entry: ConfigEntry) -> int:
@@ -158,6 +160,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         entry_id=entry.entry_id,
         aft_pin=entry.data.get(CONF_AFT_PIN),
         aft_slot=entry.data.get(CONF_AFT_SLOT),
+        aiot_nid=entry.data.get(CONF_AIOT_NID),
+        aiot_code=entry.data.get(CONF_AIOT_CODE),
     )
 
     # AFT Aroma: keep the managed schedule slot fixed once chosen (#48), so

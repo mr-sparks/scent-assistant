@@ -57,6 +57,7 @@ from .protocol_ble import (
     AiDiffuserProtocol,
     AromasoundProtocol,
     AftAromaProtocol,
+    AromaIotProtocol,
     get_protocol,
     detect_device_type,
 )
@@ -132,6 +133,8 @@ class ScentDiffuserDevice:
         entry_id: str | None = None,
         aft_pin: int | None = None,
         aft_slot: int | None = None,
+        aiot_nid: str | None = None,
+        aiot_code: str | None = None,
     ) -> None:
         # HomeAssistant reference, used to fetch a cached BLEDevice via
         # the core bluetooth integration before opening a connection.
@@ -199,6 +202,7 @@ class ScentDiffuserDevice:
         self._protocol: BleProtocol = get_protocol(
             self._device_type, mac=mac, pid=pid, name=ble_name,
             aft_pin=aft_pin, aft_slot=aft_slot,
+            aiot_nid=aiot_nid, aiot_code=aiot_code,
         )
         # AFT Aroma: called with the managed schedule slot once it is first
         # chosen, so __init__ can persist it in the config entry.
@@ -367,6 +371,7 @@ class ScentDiffuserDevice:
             DeviceType.AI_DIFFUSER: "AI-Diffuser",
             DeviceType.AROMASOUND: "Aromasound Lilywood",
             DeviceType.AFT_AROMA: "AFT Aroma",
+            DeviceType.AROMA_IOT: "Aroma IOT",
         }
         base = mapping.get(self._device_type, self._device_type.value)
         if isinstance(self._protocol, AromasoundProtocol):
@@ -914,6 +919,18 @@ class ScentDiffuserDevice:
                         for frame in self._protocol.build_session_frames(self._gw_password):
                             await self._ble_send(frame)
                             await asyncio.sleep(0.5 if frame[3] in (0x09, 0x51) else 0.25)
+                        # Aroma IOT acks commands sent before its login
+                        # completes but ignores them, so wait for it.
+                        if hasattr(self._protocol, "session_ready"):
+                            for _ in range(40):
+                                if self._protocol.session_ready:
+                                    break
+                                await asyncio.sleep(0.2)
+                            else:
+                                _LOGGER.warning(
+                                    "%s: no login within 8 s — commands will be ignored",
+                                    self._ble_name,
+                                )
                     except (BleakError, asyncio.TimeoutError, OSError) as err:
                         _LOGGER.warning(
                             "Scent Tech handshake failed on %s: %s",
@@ -1207,6 +1224,15 @@ class ScentDiffuserDevice:
         """True if a NACK for `sub` arrived after `mark` (a _ble_nack_seq value)."""
         return self._ble_nacks.get(sub, 0) > mark
 
+    async def _send_replies(self, frames: list[bytes]) -> None:
+        for frame in frames:
+            try:
+                await self._ble_send(frame)
+            except (BleakError, asyncio.TimeoutError, OSError) as err:
+                _LOGGER.debug("Reply write failed on %s: %s", self._ble_name, err)
+                return
+            await asyncio.sleep(0.15)
+
     def _on_ble_notification(self, sender: int, data: bytearray) -> None:
         """Handle incoming BLE notification."""
         raw = bytes(data)
@@ -1246,6 +1272,11 @@ class ScentDiffuserDevice:
                 self._ai_oil_rate_check(updates["oil_consumption_mlh"])
             if "oil_current_ml" in updates:
                 self._ai_oil_guard(updates)
+        # Frames the device expects in reply (Aroma IOT acks its greeting
+        # and pushed state).
+        replies = updates.pop("reply_frames", None)
+        if replies:
+            asyncio.ensure_future(self._send_replies(replies))
         if "nack" in updates:
             self._ble_nack_seq += 1
             self._ble_nacks[updates["nack"]] = self._ble_nack_seq
@@ -1699,7 +1730,7 @@ class ScentDiffuserDevice:
         if not self._ble_address:
             return False
         proto = self._protocol
-        if isinstance(proto, (AromaLinkBleProtocol, ScentMarketingAkProtocol, AromelyAroMaxProtocol, AftAromaProtocol)):
+        if isinstance(proto, (AromaLinkBleProtocol, ScentMarketingAkProtocol, AromelyAroMaxProtocol, AftAromaProtocol, AromaIotProtocol)):
             cmd = proto.build_fan(on)
             if await self._ble_execute(cmd):
                 self._state.fan = on
