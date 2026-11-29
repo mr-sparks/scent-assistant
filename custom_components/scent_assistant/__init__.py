@@ -11,6 +11,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, ServiceCall, callback
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.event import async_track_time_interval
+from homeassistant.util import dt as dt_util
 import homeassistant.helpers.config_validation as cv
 import homeassistant.helpers.entity_registry as er
 
@@ -161,7 +162,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     device.oil_estimator = estimator
 
     async def _periodic_oil_estimate(now=None) -> None:
-        await estimator.async_advance(now)
+        await estimator.async_advance(dt_util.as_local(now) if now is not None else None)
 
     entry.async_on_unload(
         async_track_time_interval(

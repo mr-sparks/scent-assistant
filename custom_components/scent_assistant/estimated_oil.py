@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
-from datetime import datetime, time, timedelta
+from datetime import datetime, time, timedelta, timezone
 from typing import Any
 
 from homeassistant.components.binary_sensor import BinarySensorEntity
@@ -31,6 +31,26 @@ OIL_ESTIMATION_INTERVAL = timedelta(minutes=1)
 OIL_PERSIST_INTERVAL = timedelta(minutes=15)
 
 
+def _normalize_interval(start: datetime, end: datetime) -> tuple[datetime, datetime]:
+    """Align tzinfo on interval endpoints so wall-clock comparisons are consistent."""
+    if start.tzinfo is not None and end.tzinfo is not None:
+        end = end.astimezone(start.tzinfo)
+    elif start.tzinfo is not None and end.tzinfo is None:
+        end = end.replace(tzinfo=start.tzinfo)
+    elif start.tzinfo is None and end.tzinfo is not None:
+        start = start.replace(tzinfo=end.tzinfo)
+    return start, end
+
+
+def _elapsed_seconds(start: datetime, end: datetime) -> float:
+    """Return actual elapsed seconds between two datetimes (DST-safe when aware)."""
+    if start.tzinfo is not None and end.tzinfo is not None:
+        return (
+            end.astimezone(timezone.utc) - start.astimezone(timezone.utc)
+        ).total_seconds()
+    return (end - start).total_seconds()
+
+
 def scheduled_seconds_between(
     start: datetime,
     end: datetime,
@@ -43,12 +63,7 @@ def scheduled_seconds_between(
     The window is local wall time and may cross midnight. Equal start/end is
     treated as a full-day window, consistent with a 24-hour schedule.
     """
-    if start.tzinfo is not None and end.tzinfo is not None:
-        end = end.astimezone(start.tzinfo)
-    elif start.tzinfo is not None and end.tzinfo is None:
-        end = end.replace(tzinfo=start.tzinfo)
-    elif start.tzinfo is None and end.tzinfo is not None:
-        start = start.replace(tzinfo=end.tzinfo)
+    start, end = _normalize_interval(start, end)
     if end <= start:
         return 0.0
     start_minute = max(0, min(1439, int(start_minute)))
@@ -68,7 +83,7 @@ def scheduled_seconds_between(
             overlap_start = max(start, window_start)
             overlap_end = min(end, window_end)
             if overlap_end > overlap_start:
-                total += (overlap_end - overlap_start).total_seconds()
+                total += _elapsed_seconds(overlap_start, overlap_end)
         day += timedelta(days=1)
     return total
 
@@ -81,12 +96,7 @@ def _week_slots_consumption_ml(
     full_duty_consumption_mlh: float,
 ) -> float:
     """Integrate consumption across Aroma-Link per-weekday schedule slots."""
-    if start.tzinfo is not None and end.tzinfo is not None:
-        end = end.astimezone(start.tzinfo)
-    elif start.tzinfo is not None and end.tzinfo is None:
-        end = end.replace(tzinfo=start.tzinfo)
-    elif start.tzinfo is None and end.tzinfo is not None:
-        start = start.replace(tzinfo=end.tzinfo)
+    start, end = _normalize_interval(start, end)
     if end <= start or full_duty_consumption_mlh <= 0:
         return 0.0
     tz = start.tzinfo
@@ -119,7 +129,7 @@ def _week_slots_consumption_ml(
                 overlap_start = max(start, window_start)
                 overlap_end = min(end, window_end)
                 if overlap_end > overlap_start:
-                    seconds = (overlap_end - overlap_start).total_seconds()
+                    seconds = _elapsed_seconds(overlap_start, overlap_end)
                     duty = work / (work + pause)
                     used_ml += seconds / 3600 * full_duty_consumption_mlh * duty
         day += timedelta(days=1)
@@ -209,8 +219,8 @@ class OilEstimator:
                     self.remaining_ml = max(0.0, min(self.capacity_ml, float(data["remaining_ml"])))
                     stamp = data.get("last_update")
                     self.last_update = datetime.fromisoformat(stamp) if stamp else None
-                    if self.last_update is not None and self.last_update.tzinfo is None:
-                        self.last_update = self.last_update.astimezone()
+                    if self.last_update is not None:
+                        self.last_update = self._to_local(self.last_update)
                 except (KeyError, TypeError, ValueError):
                     self.remaining_ml = self.capacity_ml
                     self.last_update = None
@@ -223,6 +233,15 @@ class OilEstimator:
     @staticmethod
     def _now() -> datetime:
         return dt_util.now()
+
+    def _to_local(self, dt: datetime) -> datetime:
+        """Convert a timestamp (e.g. UTC from HA timers) to local wall timezone."""
+        local_tz = self._now().tzinfo
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=local_tz) if local_tz is not None else dt.astimezone()
+        if local_tz is not None:
+            return dt.astimezone(local_tz)
+        return dt
 
     async def _save(self, *, force: bool = False) -> None:
         now = self.last_update or self._now()
@@ -280,8 +299,8 @@ class OilEstimator:
         if not self.enabled:
             return
         async with self._lock:
-            now = now or self._now()
-            previous = self.last_update
+            now = self._to_local(now) if now is not None else self._now()
+            previous = self._to_local(self.last_update) if self.last_update is not None else None
             if previous is not None and now > previous:
                 self.remaining_ml = self._compute_for_current_state(previous, now)
                 self.last_update = now
@@ -309,8 +328,8 @@ class OilEstimator:
         if not self.enabled:
             return
         async with self._lock:
-            now = now or self._now()
-            previous = self.last_update
+            now = self._to_local(now) if now is not None else self._now()
+            previous = self._to_local(self.last_update) if self.last_update is not None else None
             if previous is not None and now > previous and radar_mode != 1:
                 self.remaining_ml = estimate_consumption_ml(
                     remaining_ml=self.remaining_ml,
@@ -348,8 +367,9 @@ class OilEstimator:
         """Apply options, clamp to capacity and reset the interval baseline."""
         async with self._lock:
             now = self._now()
-            if self.enabled and self.last_update is not None and now > self.last_update:
-                self.remaining_ml = self._compute_for_current_state(self.last_update, now)
+            previous = self._to_local(self.last_update) if self.last_update is not None else None
+            if self.enabled and previous is not None and now > previous:
+                self.remaining_ml = self._compute_for_current_state(previous, now)
             self.enabled = bool(options.get("oil_estimation_enabled", DEFAULT_OIL_ESTIMATION_ENABLED))
             self.capacity_ml = max(1.0, float(options.get("oil_bottle_capacity_ml", DEFAULT_OIL_BOTTLE_CAPACITY_ML)))
             self.full_duty_mlh = max(0.0, float(options.get("oil_full_duty_consumption_mlh", DEFAULT_OIL_FULL_DUTY_CONSUMPTION_MLH)))

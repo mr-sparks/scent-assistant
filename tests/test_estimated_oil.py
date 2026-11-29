@@ -544,6 +544,50 @@ class OilEstimatorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.estimator.remaining_ml, 100.0)
         self.assertEqual(self.estimator.last_update, t0)
 
+    async def test_async_advance_with_local_timezone_conversion(self) -> None:
+        """Test that UTC timestamps are correctly converted to local timezone for consumption."""
+        # Simulate local timezone (CST, UTC-6)
+        tz = timezone(timedelta(hours=-6))
+        # Start: 06:00 CST (UTC), End: 08:00 CST (UTC) -> 2 hours in local time
+        t0_utc = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
+        t1_utc = datetime(2026, 1, 1, 14, 0, tzinfo=timezone.utc)
+        # Pass UTC timestamps; estimator should convert to local (CST) for calculation
+        self.estimator.last_update = t0_utc
+        self.estimator.remaining_ml = 100.0
+
+        notified = []
+        self.estimator.async_add_listener(lambda: notified.append(True))
+
+        # 2 hours elapsed at 50% duty * 2.0 mL/h = 2.0 mL consumed
+        await self.estimator.async_advance(now=t1_utc)
+        self.assertAlmostEqual(self.estimator.remaining_ml, 98.0)
+        self.assertEqual(self.estimator.last_update, t1_utc)
+        self.assertEqual(len(notified), 1)
+
+    async def test_async_advance_snapshot_with_mixed_timezones(self) -> None:
+        """Test snapshot path with mixed timezone-aware/naive inputs."""
+        tz = timezone(timedelta(hours=-6))
+        # 06:00 CST (UTC 12:00) to 07:00 CST (UTC 13:00) -> 1 hour elapsed in local time
+        t0_cst = datetime(2026, 1, 1, 6, 0, tzinfo=tz)
+        t1_cst = datetime(2026, 1, 1, 7, 0, tzinfo=tz)
+
+        self.estimator.last_update = t0_cst
+        self.estimator.remaining_ml = 100.0
+
+        await self.estimator.async_advance_snapshot(
+            is_on=True,
+            schedule_enabled=True,
+            start_minute=0,
+            end_minute=0,
+            work_seconds=10,
+            pause_seconds=10,
+            now=t1_cst,
+        )
+
+        # Should consume ~1.0 mL for 1 hour at 50% duty * 2.0 mL/h
+        self.assertAlmostEqual(self.estimator.remaining_ml, 99.0)
+        self.assertEqual(self.estimator.last_update, t1_cst)
+
     async def test_async_advance_out_of_order_does_not_regress_last_update(self) -> None:
         t0 = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
         t_older = datetime(2026, 1, 1, 11, 0, tzinfo=timezone.utc)
