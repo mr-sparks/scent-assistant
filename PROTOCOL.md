@@ -352,6 +352,59 @@ Little-endian: rate integer `[3-4]`, current volume `[5-6]` (`FFFF` until a
 fragrance is set in the app), capacity `[7-8]`, rate fraction `[9-10]` in
 1/10000 (so `03 00 … 80 25` = 3.96 mL/h), oil type `[15-16]`.
 
+## Aromasound Protocol (Bigben Lilywood, com.sjty.drone)
+
+Decoded from the official Android app **Aromasound** (package `com.sjty.drone`,
+classes `MainDevice`, `MainDeviceLillywood`, `SendData`). Not yet confirmed on
+hardware.
+
+### Advertisement and GATT
+
+- BLE names: `Lilywood-ble`, `Lily-ble`, `iAroma_ble`. The speaker is a separate
+  classic-Bluetooth device called `Lilywood` (A2DP only).
+- Service `AE00`; commands written to `AE01`, replies and state notified on `AE02`.
+
+### Frame
+
+```
+AA <cmd> <data: 8 bytes, zero-padded> FF <crc8>
+```
+
+12 bytes. `crc8` is CRC-8/MAXIM (reflected poly `0x8C`, init `0`) over the 11
+preceding bytes. Replies start with `BB`, `DD`, `CC` or `EE` followed by the
+command byte.
+
+### Commands
+
+| Cmd | Function | Data | Reply |
+|---|---|---|---|
+| `F0` | Read light | — | `BB F0` |
+| `F1` | Colour lamp on/off | `01` / `00` | |
+| `F2` | Warm-white lamp on/off | `01` / `00` | |
+| `F3` | Lamp mode | `01` colour / `00` warm | |
+| `F4` | RGB | Lilywood: `B R G` (other models `G R B`) | |
+| `F5` | Colour brightness | `0`–`100` | |
+| `F6` | Warm-white brightness | `20`–`255` | |
+| `F7` | Mist | `intensity(0–5) on timer mode` | `BB F7` |
+| `FB` | Read mist | — | `BB FB` |
+| `E0` | Set clock | `year(u16 BE) month day hour minute second` | |
+
+Mist timer: `0` constant, `1` 30 min, `2` 1 h, `3` 2 h, `4` 3 h. Mode: `00`
+continuous, `01` intermittent (15 s on / off). The app also has mist schedules
+(`F8`–`FA`), alarms (`FC`–`FF`) and a volume command (`E3`/`E4`); these are not
+used by the integration.
+
+### Notifications
+
+| Header | Meaning | Bytes |
+|---|---|---|
+| `BB F0` | Light | `[2]` colour mode, `[3]` on, `[4]` B, `[5]` R, `[6]` G, `[7]` colour brightness, `[8]` warm brightness |
+| `BB FB`, `DD F7` | Mist | `[2]` intensity, `[3]` on, `[4]` timer, `[5]` intermittent |
+| `DD F5` | Mist toggled on the unit | `00` off, `01` continuous, `02` intermittent |
+| `DD F6` | Mist timer | `[2]` timer |
+
+---
+
 ## Building Packets (Python)
 
 ```python

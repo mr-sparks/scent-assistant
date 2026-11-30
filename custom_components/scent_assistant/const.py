@@ -17,6 +17,7 @@ class DeviceType(StrEnum):
     AROMELY_ARO_MAX = "aromely_aro_max"                # Aromely Aro Max (FFE0 service, 55-framed register protocol)
     SCENT_TECH = "scent_tech"                          # YooAI OEM, ScentLab / Scent Tech apps (FFE1, 55 AA … 5A frames)
     AI_DIFFUSER = "ai_diffuser"                        # AI-Diffuser app (com.lm.aidiffuser), Telink 1910/2b10, JSON-wrapped FE EF frames
+    AROMASOUND = "aromasound"                          # Bigben Aromasound app (com.sjty.drone): Lilywood ultrasonic diffuser, AE00/AE01/AE02
 
 
 # ---------------------------------------------------------------------------
@@ -90,6 +91,32 @@ AI_DIFFUSER_SUB_POWER = 0x0E       # write: 00 = run, 01 = stop
 AI_DIFFUSER_SUB_SLOT = 0x18        # write: one schedule slot
 AI_DIFFUSER_SUB_WEEK = 0x14        # write: one slot's day mask
 AI_DIFFUSER_SLOTS = 6
+
+# Bigben Aromasound app (com.sjty.drone, by SJTY): Lilywood, Lily and
+# iAroma ultrasonic diffusers. Commands go to AE01, replies and state
+# changes come back on AE02. Every command is a fixed 12-byte frame
+# "AA <cmd> <8 data bytes, zero-padded> FF <crc8>" where crc8 is the
+# reflected Dallas/Maxim CRC (poly 0x8C, init 0) over the 11 bytes before
+# it. Replies start with BB / DD / CC / EE followed by the command byte.
+AROMASOUND_SERVICE_UUID = "0000ae00-0000-1000-8000-00805f9b34fb"
+AROMASOUND_CHAR_WRITE_UUID = "0000ae01-0000-1000-8000-00805f9b34fb"
+AROMASOUND_CHAR_NOTIFY_UUID = "0000ae02-0000-1000-8000-00805f9b34fb"
+AROMASOUND_FRAME_HEADER = 0xAA
+AROMASOUND_FRAME_TRAILER = 0xFF
+AROMASOUND_CMD_LIGHT_QUERY = 0xF0   # reply BB F0: light state
+AROMASOUND_CMD_COLOR_LIGHT = 0xF1   # 01 on / 00 off
+AROMASOUND_CMD_WARM_LIGHT = 0xF2    # 01 on / 00 off
+AROMASOUND_CMD_LIGHT_MODE = 0xF3    # 01 colour / 00 warm white
+AROMASOUND_CMD_RGB = 0xF4           # Lilywood order: B R G
+AROMASOUND_CMD_COLOR_BRIGHTNESS = 0xF5  # 0-100
+AROMASOUND_CMD_WARM_BRIGHTNESS = 0xF6   # 20-255
+AROMASOUND_CMD_MIST = 0xF7          # intensity(0-5) on timer(0-4) intermittent
+AROMASOUND_CMD_MIST_QUERY = 0xFB    # reply BB FB: mist state
+AROMASOUND_CMD_TIME = 0xE0          # year(u16 BE) month day hour minute second
+AROMASOUND_MIST_LEVEL_MAX = 5
+# F7 timer byte: index into the app's shut-off timer list.
+AROMASOUND_MIST_TIMERS = {0: "constant", 1: "30min", 2: "1h", 3: "2h", 4: "3h"}
+AROMASOUND_WARM_BRIGHTNESS_MIN = 20
 
 # Frame: 55 <dir> <reg> <type> [<len> <payload...>] <checksum>
 # checksum = sum of every byte after the 0x55 header, mod 256.
@@ -317,6 +344,10 @@ BLE_NAME_PATTERNS = {
     # from Aroma-Link's "Scent " (space); before this entry they fell
     # through to the Aroma-Link default and never answered (#30).
     DeviceType.SCENT_TECH: ["Scent-"],
+    # Bigben Aromasound (MainDeviceLillywood.DEVICE_NAME*). The audio side
+    # of the Lilywood is a separate classic-Bluetooth device named plain
+    # "Lilywood", which never shows up in a BLE scan.
+    DeviceType.AROMASOUND: ["Lilywood-ble", "Lily-ble", "iAroma_ble"],
 }
 
 # Aroma-Link name code: the second dot part of "<name>.<code>.<suffix>".

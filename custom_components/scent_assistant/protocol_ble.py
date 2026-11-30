@@ -73,6 +73,13 @@ from .const import (
     AI_DIFFUSER_CMD_HARDWARE, AI_DIFFUSER_CMD_WEEK, AI_DIFFUSER_CMD_OIL,
     AI_DIFFUSER_SUB_TIME, AI_DIFFUSER_SUB_POWER, AI_DIFFUSER_SUB_SLOT,
     AI_DIFFUSER_SUB_WEEK, AI_DIFFUSER_SLOTS,
+    AROMASOUND_SERVICE_UUID, AROMASOUND_CHAR_WRITE_UUID, AROMASOUND_CHAR_NOTIFY_UUID,
+    AROMASOUND_FRAME_HEADER, AROMASOUND_FRAME_TRAILER,
+    AROMASOUND_CMD_LIGHT_QUERY, AROMASOUND_CMD_COLOR_LIGHT, AROMASOUND_CMD_WARM_LIGHT,
+    AROMASOUND_CMD_LIGHT_MODE, AROMASOUND_CMD_RGB, AROMASOUND_CMD_COLOR_BRIGHTNESS,
+    AROMASOUND_CMD_WARM_BRIGHTNESS, AROMASOUND_CMD_MIST, AROMASOUND_CMD_MIST_QUERY,
+    AROMASOUND_CMD_TIME, AROMASOUND_MIST_LEVEL_MAX, AROMASOUND_MIST_TIMERS,
+    AROMASOUND_WARM_BRIGHTNESS_MIN,
     BLE_NAME_PATTERNS,
     AL_NAME_CODES,
     TUYA_HEADER, TUYA_VERSION,
@@ -210,6 +217,15 @@ class DiffuserState:
     slot_level: int | None = None
     # Aroma-Link 0A [47..48]: deviceCode.
     device_code: int | None = None
+    # Aromasound (Lilywood): mist shut-off timer index (AROMASOUND_MIST_TIMERS)
+    # and intermittent ("15 s on / off") mode; the intensity uses `level`.
+    mist_timer: int | None = None
+    mist_intermittent: bool | None = None
+    # Aromasound light: one lamp that is either colour (RGB, uses rgb_on /
+    # rgb_color) or warm white. True = colour mode.
+    light_color_mode: bool | None = None
+    color_brightness: int | None = None   # 0-100
+    warm_brightness: int | None = None    # 20-255
 
 
 @dataclass
@@ -3204,6 +3220,174 @@ class AiDiffuserProtocol(BleProtocol):
         return out
 
 
+# ---------------------------------------------------------------------------
+# Bigben Aromasound (Lilywood / Lily / iAroma)
+# ---------------------------------------------------------------------------
+
+def aromasound_crc8(data: bytes) -> int:
+    """Reflected CRC-8 Dallas/Maxim (poly 0x8C, init 0), as in SendData.CRC8."""
+    crc = 0
+    for byte in data:
+        crc ^= byte
+        for _ in range(8):
+            crc = (crc >> 1) ^ 0x8C if crc & 1 else crc >> 1
+    return crc
+
+
+class AromasoundProtocol(BleProtocol):
+    """Bigben Aromasound app (com.sjty.drone) — Lilywood ultrasonic diffuser.
+
+    Decoded from the official Android app (MainDevice, MainDeviceLillywood,
+    SendData); see PROTOCOL.md. Not yet validated on hardware.
+
+    The mist command (F7) carries intensity, on/off, timer and mode in one
+    frame, so the protocol keeps the last known values and rebuilds the
+    whole frame when only one of them changes (power included).
+    """
+
+    device_type = DeviceType.AROMASOUND
+    service_uuid = AROMASOUND_SERVICE_UUID
+    write_char_uuid = AROMASOUND_CHAR_WRITE_UUID
+    notify_char_uuid = AROMASOUND_CHAR_NOTIFY_UUID
+    # Physical-button changes are only pushed while connected and HA drops
+    # the link when idle, so poll the mist and light state.
+    periodic_refresh = True
+
+    def __init__(self) -> None:
+        self.mist_level = 2
+        self.mist_on = False
+        self.mist_timer = 0
+        self.mist_intermittent = False
+
+    @staticmethod
+    def frame(cmd: int, data: bytes | list[int] = b"") -> bytes:
+        """AA <cmd> <8 data bytes> FF <crc8>."""
+        payload = bytes(data)
+        if len(payload) > 8:
+            raise ValueError("Aromasound frames carry at most 8 data bytes")
+        body = bytes([AROMASOUND_FRAME_HEADER, cmd]) + payload.ljust(8, b"\x00") + bytes(
+            [AROMASOUND_FRAME_TRAILER]
+        )
+        return body + bytes([aromasound_crc8(body)])
+
+    # -- mist -------------------------------------------------------------
+
+    def build_mist(
+        self,
+        on: bool | None = None,
+        level: int | None = None,
+        timer: int | None = None,
+        intermittent: bool | None = None,
+    ) -> bytes:
+        """F7 with the given fields changed and the others kept."""
+        if on is not None:
+            self.mist_on = bool(on)
+        if level is not None:
+            self.mist_level = max(0, min(AROMASOUND_MIST_LEVEL_MAX, int(level)))
+        if timer is not None:
+            if timer not in AROMASOUND_MIST_TIMERS:
+                raise ValueError(f"Unknown Aromasound mist timer {timer}")
+            self.mist_timer = timer
+        if intermittent is not None:
+            self.mist_intermittent = bool(intermittent)
+        return self.frame(AROMASOUND_CMD_MIST, [
+            self.mist_level,
+            1 if self.mist_on else 0,
+            self.mist_timer,
+            1 if self.mist_intermittent else 0,
+        ])
+
+    def build_power(self, on: bool) -> bytes:
+        return self.build_mist(on=on)
+
+    def build_query(self) -> bytes:
+        return self.frame(AROMASOUND_CMD_MIST_QUERY)
+
+    def build_light_query(self) -> bytes:
+        return self.frame(AROMASOUND_CMD_LIGHT_QUERY)
+
+    # -- light ------------------------------------------------------------
+
+    def build_light_mode(self, color: bool) -> bytes:
+        return self.frame(AROMASOUND_CMD_LIGHT_MODE, [1 if color else 0])
+
+    def build_color_light(self, on: bool) -> bytes:
+        return self.frame(AROMASOUND_CMD_COLOR_LIGHT, [1 if on else 0])
+
+    def build_warm_light(self, on: bool) -> bytes:
+        return self.frame(AROMASOUND_CMD_WARM_LIGHT, [1 if on else 0])
+
+    def build_rgb(self, r: int, g: int, b: int) -> bytes:
+        # MainDeviceLillywood.setRgb sends blue, red, green.
+        return self.frame(AROMASOUND_CMD_RGB, [b & 0xFF, r & 0xFF, g & 0xFF])
+
+    def build_color_brightness(self, value: int) -> bytes:
+        return self.frame(AROMASOUND_CMD_COLOR_BRIGHTNESS, [max(0, min(100, int(value)))])
+
+    def build_warm_brightness(self, value: int) -> bytes:
+        return self.frame(
+            AROMASOUND_CMD_WARM_BRIGHTNESS,
+            [max(AROMASOUND_WARM_BRIGHTNESS_MIN, min(255, int(value)))],
+        )
+
+    # -- clock ------------------------------------------------------------
+
+    def build_time_sync(self, now: datetime | None = None) -> bytes:
+        now = now or datetime.now()
+        return self.frame(AROMASOUND_CMD_TIME, [
+            now.year >> 8, now.year & 0xFF,
+            now.month, now.day, now.hour, now.minute, now.second,
+        ])
+
+    # -- notifications ----------------------------------------------------
+
+    def _mist_updates(self, on: bool, intermittent: bool | None = None) -> dict:
+        self.mist_on = on
+        result: dict = {"power": on, "phase": "spraying" if on else "off"}
+        if intermittent is not None:
+            self.mist_intermittent = intermittent
+            result["mist_intermittent"] = intermittent
+        return result
+
+    def parse_notification(self, data: bytes) -> dict:
+        if len(data) < 2:
+            return {}
+        head, cmd = data[0], data[1]
+        result: dict = {}
+        if head == 0xBB and cmd == AROMASOUND_CMD_LIGHT_QUERY and len(data) >= 9:
+            # [2] colour mode, [3] on, [4] B, [5] R, [6] G,
+            # [7] colour brightness, [8] warm brightness.
+            result["light_color_mode"] = data[2] != 0
+            result["rgb_on"] = data[3] != 0
+            result["rgb_color"] = (data[5], data[6], data[4])
+            result["color_brightness"] = data[7]
+            result["warm_brightness"] = data[8]
+        elif (
+            (head == 0xBB and cmd == AROMASOUND_CMD_MIST_QUERY)
+            or (head == 0xDD and cmd == AROMASOUND_CMD_MIST)
+        ) and len(data) >= 6:
+            # [2] intensity, [3] on, [4] timer, [5] intermittent.
+            self.mist_level = min(data[2], AROMASOUND_MIST_LEVEL_MAX)
+            result.update(self._mist_updates(data[3] != 0, data[5] != 0))
+            result["level"] = self.mist_level
+            if data[4] in AROMASOUND_MIST_TIMERS:
+                self.mist_timer = data[4]
+                result["mist_timer"] = data[4]
+        elif head == 0xDD and cmd == 0xF5 and len(data) >= 3:
+            # Mist toggled on the unit: 00 off, 01 continuous, 02 intermittent.
+            if data[2] == 0:
+                result.update(self._mist_updates(False))
+            elif data[2] in (1, 2):
+                result.update(self._mist_updates(True, data[2] == 2))
+        elif head == 0xDD and cmd == 0xF6 and len(data) >= 3:
+            if data[2] in AROMASOUND_MIST_TIMERS:
+                self.mist_timer = data[2]
+                result["mist_timer"] = data[2]
+        else:
+            _LOGGER.debug("Aromasound: unhandled notification %s", data.hex())
+        return result
+
+
 def _detect_ai_diffuser(advertisement_data) -> bool:
     """Match an AI-Diffuser device by the 16-bit service UUID it advertises."""
     if advertisement_data is None:
@@ -3245,6 +3429,8 @@ def get_protocol(
         return ScentTechProtocol()
     elif device_type == DeviceType.AI_DIFFUSER:
         return AiDiffuserProtocol(mac=mac)
+    elif device_type == DeviceType.AROMASOUND:
+        return AromasoundProtocol()
     raise ValueError(f"Unknown device type: {device_type}")
 
 
