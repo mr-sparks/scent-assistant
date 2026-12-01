@@ -78,8 +78,8 @@ from .const import (
     AROMASOUND_CMD_LIGHT_QUERY, AROMASOUND_CMD_COLOR_LIGHT, AROMASOUND_CMD_WARM_LIGHT,
     AROMASOUND_CMD_LIGHT_MODE, AROMASOUND_CMD_RGB, AROMASOUND_CMD_COLOR_BRIGHTNESS,
     AROMASOUND_CMD_WARM_BRIGHTNESS, AROMASOUND_CMD_MIST, AROMASOUND_CMD_MIST_QUERY,
-    AROMASOUND_CMD_TIME, AROMASOUND_MIST_LEVEL_MAX, AROMASOUND_MIST_TIMERS,
-    AROMASOUND_WARM_BRIGHTNESS_MIN,
+    AROMASOUND_CMD_TIME, AROMASOUND_MIST_TIMERS, AROMASOUND_MODELS,
+    AROMASOUND_WARM_BRIGHTNESS_MIN, AromasoundModel, aromasound_model,
     BLE_NAME_PATTERNS,
     AL_NAME_CODES,
     TUYA_HEADER, TUYA_VERSION,
@@ -3235,10 +3235,11 @@ def aromasound_crc8(data: bytes) -> int:
 
 
 class AromasoundProtocol(BleProtocol):
-    """Bigben Aromasound app (com.sjty.drone) — Lilywood ultrasonic diffuser.
+    """Bigben Aromasound app (com.sjty.drone) — Lilywood, Kumo, Fuji, ….
 
-    Decoded from the official Android app (MainDevice, MainDeviceLillywood,
-    SendData); see PROTOCOL.md. Not yet validated on hardware.
+    Decoded from the official Android app (MainDevice and its per-model
+    subclasses, SendData); see PROTOCOL.md. Confirmed on a Lilywood; the
+    other models follow the app's per-model overrides (AromasoundModel).
 
     The mist command (F7) carries intensity, on/off, timer and mode in one
     frame, so the protocol keeps the last known values and rebuilds the
@@ -3253,8 +3254,11 @@ class AromasoundProtocol(BleProtocol):
     # the link when idle, so poll the mist and light state.
     periodic_refresh = True
 
-    def __init__(self) -> None:
-        self.mist_level = 2
+    def __init__(self, model: AromasoundModel | None = None) -> None:
+        # Unknown names (e.g. a renamed unit) get the Lilywood profile, the
+        # only one confirmed on hardware.
+        self.model = model or AROMASOUND_MODELS[0]
+        self.mist_level = 2  # in the model's scale (level_min..level_max)
         self.mist_on = False
         self.mist_timer = 0
         self.mist_intermittent = False
@@ -3283,18 +3287,20 @@ class AromasoundProtocol(BleProtocol):
         if on is not None:
             self.mist_on = bool(on)
         if level is not None:
-            self.mist_level = max(0, min(AROMASOUND_MIST_LEVEL_MAX, int(level)))
+            self.mist_level = max(self.model.level_min, min(self.model.level_max, int(level)))
         if timer is not None:
             if timer not in AROMASOUND_MIST_TIMERS:
                 raise ValueError(f"Unknown Aromasound mist timer {timer}")
             self.mist_timer = timer
         if intermittent is not None:
             self.mist_intermittent = bool(intermittent)
+        # Models without the timer screen always send constant/continuous.
+        has_timer = self.model.has_timer
         return self.frame(AROMASOUND_CMD_MIST, [
-            self.mist_level,
+            self.model.level_to_wire(self.mist_level),
             1 if self.mist_on else 0,
-            self.mist_timer,
-            1 if self.mist_intermittent else 0,
+            self.mist_timer if has_timer else 0,
+            1 if self.mist_intermittent and has_timer else 0,
         ])
 
     def build_power(self, on: bool) -> bytes:
@@ -3318,11 +3324,13 @@ class AromasoundProtocol(BleProtocol):
         return self.frame(AROMASOUND_CMD_WARM_LIGHT, [1 if on else 0])
 
     def build_rgb(self, r: int, g: int, b: int) -> bytes:
-        # MainDeviceLillywood.setRgb sends blue, red, green.
-        return self.frame(AROMASOUND_CMD_RGB, [b & 0xFF, r & 0xFF, g & 0xFF])
+        # Base MainDevice sends G R B; Lilywood/Lampion B R G; Kumo/Fuji R G B.
+        channels = {"r": r & 0xFF, "g": g & 0xFF, "b": b & 0xFF}
+        return self.frame(AROMASOUND_CMD_RGB, [channels[c] for c in self.model.rgb_order])
 
     def build_color_brightness(self, value: int) -> bytes:
-        return self.frame(AROMASOUND_CMD_COLOR_BRIGHTNESS, [max(0, min(100, int(value)))])
+        top = self.model.color_brightness_max
+        return self.frame(AROMASOUND_CMD_COLOR_BRIGHTNESS, [max(0, min(top, int(value)))])
 
     def build_warm_brightness(self, value: int) -> bytes:
         return self.frame(
@@ -3355,7 +3363,8 @@ class AromasoundProtocol(BleProtocol):
         head, cmd = data[0], data[1]
         result: dict = {}
         if head == 0xBB and cmd == AROMASOUND_CMD_LIGHT_QUERY and len(data) >= 9:
-            # [2] colour mode, [3] on, [4] B, [5] R, [6] G,
+            # [2] colour mode (Kumo/Fuji: 2-4 = effects), [3] on,
+            # [4] B, [5] R, [6] G — same order on every model,
             # [7] colour brightness, [8] warm brightness.
             result["light_color_mode"] = data[2] != 0
             result["rgb_on"] = data[3] != 0
@@ -3367,7 +3376,7 @@ class AromasoundProtocol(BleProtocol):
             or (head == 0xDD and cmd == AROMASOUND_CMD_MIST)
         ) and len(data) >= 6:
             # [2] intensity, [3] on, [4] timer, [5] intermittent.
-            self.mist_level = min(data[2], AROMASOUND_MIST_LEVEL_MAX)
+            self.mist_level = self.model.level_from_wire(data[2])
             result.update(self._mist_updates(data[3] != 0, data[5] != 0))
             result["level"] = self.mist_level
             if data[4] in AROMASOUND_MIST_TIMERS:
@@ -3404,6 +3413,7 @@ def get_protocol(
     device_type: DeviceType,
     mac: str = "",
     pid: int | None = None,
+    name: str | None = None,
 ) -> BleProtocol:
     """Get the appropriate protocol handler for a device type.
 
@@ -3430,7 +3440,7 @@ def get_protocol(
     elif device_type == DeviceType.AI_DIFFUSER:
         return AiDiffuserProtocol(mac=mac)
     elif device_type == DeviceType.AROMASOUND:
-        return AromasoundProtocol()
+        return AromasoundProtocol(aromasound_model(name))
     raise ValueError(f"Unknown device type: {device_type}")
 
 
@@ -3536,6 +3546,8 @@ def detect_device_type(
 
     if not ble_name:
         return None
+    if aromasound_model(ble_name) is not None:
+        return DeviceType.AROMASOUND
     lowered = ble_name.lower()
     for dtype, patterns in BLE_NAME_PATTERNS.items():
         for pattern in patterns:

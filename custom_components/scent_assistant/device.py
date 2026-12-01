@@ -166,7 +166,9 @@ class ScentDiffuserDevice:
         # devices with PID 98 use the Tuya-DP hex parser.
         mac = (ble_address or "").replace(":", "")
         pid = self._sm_metadata.get("pid") if self._sm_metadata else None
-        self._protocol: BleProtocol = get_protocol(self._device_type, mac=mac, pid=pid)
+        self._protocol: BleProtocol = get_protocol(
+            self._device_type, mac=mac, pid=pid, name=ble_name,
+        )
 
         # Cloud
         self._cloud: AromaLinkCloudClient | None = cloud_client
@@ -300,6 +302,8 @@ class ScentDiffuserDevice:
             DeviceType.AROMASOUND: "Aromasound Lilywood",
         }
         base = mapping.get(self._device_type, self._device_type.value)
+        if isinstance(self._protocol, AromasoundProtocol):
+            return f"Aromasound {self._protocol.model.name}"
         if self._device_type == DeviceType.AROMA_LINK and self._state.model_code:
             base = f"{base} {self._state.model_code}"
         # Append the PID when known — different OEMs share the same family
@@ -418,6 +422,12 @@ class ScentDiffuserDevice:
         if isinstance(proto, ScentMarketingAkProtocol):
             return proto.is_cy_variant
         return None
+
+    @property
+    def aromasound_model(self):
+        """The AromasoundModel profile (None on other families)."""
+        proto = self._protocol
+        return proto.model if isinstance(proto, AromasoundProtocol) else None
 
     @property
     def ai_diffuser_schedule(self) -> dict | None:
@@ -1620,8 +1630,8 @@ class ScentDiffuserDevice:
     ) -> bool:
         """Drive the Aromasound lamp (colour or warm white).
 
-        `brightness` is 0-255 (HA scale): F5 takes 0-100 in colour mode,
-        F6 takes 20-255 in warm-white mode. Off switches both lamps off,
+        `brightness` is 0-255 (HA scale): F5 takes 0-100 (Kumo 0-80) in
+        colour mode, F6 takes 20-255 in warm-white mode. Off switches both lamps off,
         since which one is lit is only known after a read.
         """
         proto = self._protocol
@@ -1640,7 +1650,8 @@ class ScentDiffuserDevice:
                 if rgb is not None:
                     frames.append(proto.build_rgb(*rgb))
                 if brightness is not None:
-                    frames.append(proto.build_color_brightness(max(1, round(brightness * 100 / 255))))
+                    top = proto.model.color_brightness_max
+                    frames.append(proto.build_color_brightness(max(1, round(brightness * top / 255))))
                 frames.append(proto.build_color_light(True))
             else:
                 if brightness is not None:

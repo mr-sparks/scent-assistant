@@ -65,7 +65,19 @@ Diffusers whose Bluetooth name has the form `<name>.<code>.<suffix>`, with a cod
 
 **New in 1.2.3:** diffusers that advertise as `Scent-…` and use the **ScentLab** or **Scent Tech** app (YooAI OEM — e.g. Magnifiscent ZenPlug / Grasse Aroma GAH-04P, `Scent-B501F`, AromaDiffusing Mini Pro, unbranded `Scent-BG101W`). Power, all five schedules and time sync are implemented from protocol work by the community and confirmed on a `Scent-B501F` and a Mini Pro; reports from other models are welcome.
 
-**Experimental:** the **Bigben Aromasound Lilywood** ultrasonic diffuser (BLE name `Lilywood-ble`; `Lily-ble` and `iAroma_ble` use the same app and are matched too). Mist on/off, intensity (0–5), shut-off timer, continuous/intermittent mode, the lamp (RGB colour or warm white, with brightness) and time sync are implemented from the decompiled **Aromasound** app; hardware confirmation is pending. The built-in speaker is a separate classic-Bluetooth (A2DP) device and is not controlled here.
+**Bigben Aromasound** ultrasonic diffusers (the **Aromasound** app): mist on/off and intensity, the lamp (RGB colour or warm white, with brightness) and time sync; plus the shut-off timer and continuous/intermittent mode on the models whose app screen has them. Confirmed on a **Lilywood** (`Lilywood-ble`); the other models the app drives are matched by their BLE name and use its per-model settings, but are untested:
+
+| Model | BLE name | Intensity | Timer / mode |
+|---|---|---|---|
+| Lilywood (Lily, iAroma) | `Lilywood-ble`, `Lily-ble`, `iAroma_ble` | 0–5 | ✓ |
+| Lampion | `Lampion-ble`, `Lampion_ble` | 1–3 | ✓ |
+| Kumo | `KUMO-ble` | 1–3 | — |
+| Fuji | `FUJI-ble` | 1–3 | — |
+| Lantao | `Lantao-BLE` | 1–3 | — |
+| Symphoney | `Symphoney_ble` | 0–5 | ✓ |
+| Honey | `Honey`, `Honey_BLE`, `Honey-BLE` | 0–5 | ✓ |
+
+The built-in speaker is a separate classic-Bluetooth (A2DP) device and is not controlled here.
 
 > **Have a working device not listed here?** Please [open an issue](https://github.com/mr-sparks/scent-assistant/issues) to let us know!
 
@@ -352,7 +364,7 @@ This integration was built by reverse engineering the BLE protocols of both devi
 | Scent Marketing AK | `8F` login (PIN 8888) + `2A`/`4A` schedule | None (length-framed) | Power, Fan, Program, schedule read-back; V2 + V3 variants |
 | Aromely Aro Max | `55 <dir> <reg> <type> [len payload]` on FFE0/FFE1/FFE2 | Sum mod 256 | Power, fan, daily schedule (work/pause as u16 seconds) |
 | Scent Tech / ScentLab | `55 AA <len> <cmd> … <chk> 5A` on FFE1 (write + notify) | Negated sum | Power, five schedules (16-byte records), time sync, optional password |
-| Aromasound (Lilywood) | `AA <cmd> <8 bytes> FF <crc>` on AE01, replies on AE02 | CRC-8/MAXIM | Mist (on, intensity, timer, mode), RGB / warm-white lamp, time sync |
+| Aromasound | `AA <cmd> <8 bytes> FF <crc>` on AE01, replies on AE02 | CRC-8/MAXIM | Mist (on, intensity, timer, mode), RGB / warm-white lamp, time sync |
 | AI-Diffuser | JSON envelope carrying a 24-byte `FE EF … EF FF` frame on Telink `2B10` (write + notify) | None (fixed length) | Power, active schedule slot, time sync, oil |
 
 ---

@@ -98,14 +98,57 @@ class AromasoundParseTests(unittest.TestCase):
         self.assertEqual(self.proto.parse_notification(frame("EE F1 01 90")), {})
 
 
+class AromasoundModelTests(unittest.TestCase):
+    def proto(self, name):
+        return proto_mod.get_protocol(const.DeviceType.AROMASOUND, name=name)
+
+    def test_model_from_name(self):
+        for name, model in (
+            ("Lilywood-ble", "Lilywood"), ("iAroma_ble", "Lilywood"),
+            ("Lampion_BLE", "Lampion"), ("KUMO-BLE", "Kumo"), ("kumo-ble", "Kumo"),
+            ("FUJI-ble", "Fuji"), ("LANTAO-BLE", "Lantao"),
+            ("Symphoney_BLE", "Symphoney"), ("Honey", "Honey"), ("Honey-ble", "Honey"),
+        ):
+            self.assertEqual(self.proto(name).model.name, model, name)
+        # Unknown names fall back to the Lilywood profile.
+        self.assertEqual(self.proto(None).model.name, "Lilywood")
+
+    def test_rgb_order_per_model(self):
+        self.assertEqual(self.proto("KUMO-ble").build_rgb(1, 2, 3)[2:5], bytes([1, 2, 3]))
+        self.assertEqual(self.proto("Lampion-ble").build_rgb(1, 2, 3)[2:5], bytes([3, 1, 2]))
+        self.assertEqual(self.proto("Honey").build_rgb(1, 2, 3)[2:5], bytes([2, 1, 3]))
+
+    def test_three_level_models(self):
+        kumo = self.proto("KUMO-ble")
+        self.assertEqual((kumo.model.level_min, kumo.model.level_max), (1, 3))
+        self.assertEqual(kumo.build_mist(level=3, on=True)[2:4], bytes([6, 1]))
+        self.assertEqual(kumo.build_mist(level=1)[2], 2)
+        lampion = self.proto("Lampion-ble")
+        self.assertEqual(lampion.build_mist(level=2)[2], 3)
+        for wire, level in ((1, 1), (2, 1), (3, 2), (4, 2), (5, 3), (6, 3)):
+            self.assertEqual(kumo.parse_notification(bytes([0xDD, 0xF7, wire, 1, 0, 0]))["level"], level)
+
+    def test_models_without_timer_send_constant(self):
+        fuji = self.proto("FUJI-ble")
+        fuji.mist_timer, fuji.mist_intermittent = 3, True
+        self.assertEqual(fuji.build_power(True)[2:6], bytes([4, 1, 0, 0]))
+
+    def test_kumo_colour_brightness_cap(self):
+        self.assertEqual(self.proto("KUMO-ble").build_color_brightness(100)[2], 80)
+
+
 class AromasoundDetectionTests(unittest.TestCase):
     def test_names(self):
-        for name in ("Lilywood-ble", "Lily-ble", "iAroma_ble"):
+        for name in (
+            "Lilywood-ble", "Lily-ble", "iAroma_ble", "Lampion_ble", "KUMO-ble",
+            "FUJI-BLE", "Lantao-BLE", "Symphoney_ble", "Honey", "Honey_BLE",
+        ):
             self.assertEqual(
                 proto_mod.detect_device_type(name), const.DeviceType.AROMASOUND, name
             )
-        # The classic-Bluetooth audio side must not match.
-        self.assertIsNone(proto_mod.detect_device_type("Lilywood"))
+        # The classic-Bluetooth audio side and look-alike names must not match.
+        for name in ("Lilywood", "Honeywell T6", "KUMO", "Lilywood-ble2"):
+            self.assertIsNone(proto_mod.detect_device_type(name), name)
 
     def test_get_protocol(self):
         self.assertIsInstance(

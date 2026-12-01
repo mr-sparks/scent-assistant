@@ -17,7 +17,7 @@ class DeviceType(StrEnum):
     AROMELY_ARO_MAX = "aromely_aro_max"                # Aromely Aro Max (FFE0 service, 55-framed register protocol)
     SCENT_TECH = "scent_tech"                          # YooAI OEM, ScentLab / Scent Tech apps (FFE1, 55 AA … 5A frames)
     AI_DIFFUSER = "ai_diffuser"                        # AI-Diffuser app (com.lm.aidiffuser), Telink 1910/2b10, JSON-wrapped FE EF frames
-    AROMASOUND = "aromasound"                          # Bigben Aromasound app (com.sjty.drone): Lilywood ultrasonic diffuser, AE00/AE01/AE02
+    AROMASOUND = "aromasound"                          # Bigben Aromasound app (com.sjty.drone): Lilywood, Kumo, Fuji… ultrasonic diffusers, AE00/AE01/AE02
 
 
 # ---------------------------------------------------------------------------
@@ -92,12 +92,12 @@ AI_DIFFUSER_SUB_SLOT = 0x18        # write: one schedule slot
 AI_DIFFUSER_SUB_WEEK = 0x14        # write: one slot's day mask
 AI_DIFFUSER_SLOTS = 6
 
-# Bigben Aromasound app (com.sjty.drone, by SJTY): Lilywood, Lily and
-# iAroma ultrasonic diffusers. Commands go to AE01, replies and state
-# changes come back on AE02. Every command is a fixed 12-byte frame
-# "AA <cmd> <8 data bytes, zero-padded> FF <crc8>" where crc8 is the
-# reflected Dallas/Maxim CRC (poly 0x8C, init 0) over the 11 bytes before
-# it. Replies start with BB / DD / CC / EE followed by the command byte.
+# Bigben Aromasound app (com.sjty.drone, by SJTY): Lilywood, Lampion, Kumo,
+# Fuji, Lantao, Symphoney and Honey ultrasonic diffusers. Commands go to
+# AE01, replies and state changes come back on AE02. Every command is a
+# fixed 12-byte frame "AA <cmd> <8 data bytes, zero-padded> FF <crc8>" where
+# crc8 is the reflected Dallas/Maxim CRC (poly 0x8C, init 0) over the 11
+# bytes before it. Replies start with BB / DD / CC / EE + the command byte.
 AROMASOUND_SERVICE_UUID = "0000ae00-0000-1000-8000-00805f9b34fb"
 AROMASOUND_CHAR_WRITE_UUID = "0000ae01-0000-1000-8000-00805f9b34fb"
 AROMASOUND_CHAR_NOTIFY_UUID = "0000ae02-0000-1000-8000-00805f9b34fb"
@@ -107,16 +107,86 @@ AROMASOUND_CMD_LIGHT_QUERY = 0xF0   # reply BB F0: light state
 AROMASOUND_CMD_COLOR_LIGHT = 0xF1   # 01 on / 00 off
 AROMASOUND_CMD_WARM_LIGHT = 0xF2    # 01 on / 00 off
 AROMASOUND_CMD_LIGHT_MODE = 0xF3    # 01 colour / 00 warm white
-AROMASOUND_CMD_RGB = 0xF4           # Lilywood order: B R G
-AROMASOUND_CMD_COLOR_BRIGHTNESS = 0xF5  # 0-100
+AROMASOUND_CMD_RGB = 0xF4           # byte order depends on the model
+AROMASOUND_CMD_COLOR_BRIGHTNESS = 0xF5  # 0-100 (Kumo app: 0-80)
 AROMASOUND_CMD_WARM_BRIGHTNESS = 0xF6   # 20-255
-AROMASOUND_CMD_MIST = 0xF7          # intensity(0-5) on timer(0-4) intermittent
-AROMASOUND_CMD_MIST_QUERY = 0xFB    # reply BB FB: mist state
+AROMASOUND_CMD_MIST = 0xF7          # intensity on timer intermittent
+AROMASOUND_CMD_MIST_QUERY = 0xFB    # reply DD F7 (or BB FB): mist state
 AROMASOUND_CMD_TIME = 0xE0          # year(u16 BE) month day hour minute second
-AROMASOUND_MIST_LEVEL_MAX = 5
-# F7 timer byte: index into the app's shut-off timer list.
+# F7 timer byte: index into the app's shut-off timer list (R.array.time_set).
 AROMASOUND_MIST_TIMERS = {0: "constant", 1: "30min", 2: "1h", 3: "2h", 4: "3h"}
 AROMASOUND_WARM_BRIGHTNESS_MIN = 20
+
+
+class AromasoundModel:
+    """Per-model differences in the Aromasound app (MainDevice* subclasses).
+
+    levels: "six" = slider 0-5 sent as is (base SprayActivity);
+            "odd" = three steps sent as 1/3/5 (Lampion);
+            "even" = three steps sent as 2/4/6 (Kumo, Fuji, Lantao).
+    rgb_order: F4 byte order (MainDevice.setRgb sends G R B).
+    has_timer: the app offers the shut-off timer and intermittent mode;
+            the Kumo/Fuji/Lantao screens always send 0 / continuous.
+    """
+
+    def __init__(
+        self, name: str, names: tuple[str, ...], *, levels: str = "six",
+        rgb_order: str = "grb", has_timer: bool = True,
+        color_brightness_max: int = 100,
+    ) -> None:
+        self.name = name
+        self.names = names
+        self.levels = levels
+        self.rgb_order = rgb_order
+        self.has_timer = has_timer
+        self.color_brightness_max = color_brightness_max
+
+    @property
+    def level_min(self) -> int:
+        return 0 if self.levels == "six" else 1
+
+    @property
+    def level_max(self) -> int:
+        return 5 if self.levels == "six" else 3
+
+    def level_to_wire(self, level: int) -> int:
+        level = max(self.level_min, min(self.level_max, int(level)))
+        if self.levels == "odd":
+            return level * 2 - 1
+        if self.levels == "even":
+            return level * 2
+        return level
+
+    def level_from_wire(self, value: int) -> int:
+        if self.levels == "six":
+            return min(value, 5)
+        return max(1, min(3, (value + 1) // 2))
+
+
+# Advertised names, matched case-insensitively and exactly like the app's
+# StartActivity scan filter.
+AROMASOUND_MODELS = (
+    AromasoundModel("Lilywood", ("Lilywood-ble", "Lily-ble", "iAroma_ble"), rgb_order="brg"),
+    AromasoundModel("Lampion", ("Lampion-ble", "Lampion_ble"), levels="odd", rgb_order="brg"),
+    AromasoundModel("Kumo", ("KUMO-ble",), levels="even", rgb_order="rgb",
+                    has_timer=False, color_brightness_max=80),
+    AromasoundModel("Fuji", ("FUJI-ble",), levels="even", rgb_order="rgb", has_timer=False),
+    AromasoundModel("Lantao", ("Lantao-BLE",), levels="even", has_timer=False),
+    AromasoundModel("Symphoney", ("Symphoney_ble",)),
+    AromasoundModel("Honey", ("Honey", "Honey_BLE", "Honey-BLE")),
+)
+
+
+def aromasound_model(ble_name: str | None) -> AromasoundModel | None:
+    """The Aromasound model advertising `ble_name`, if any."""
+    if not ble_name:
+        return None
+    lowered = ble_name.strip().lower()
+    for model in AROMASOUND_MODELS:
+        if lowered in (n.lower() for n in model.names):
+            return model
+    return None
+
 
 # Frame: 55 <dir> <reg> <type> [<len> <payload...>] <checksum>
 # checksum = sum of every byte after the 0x55 header, mod 256.
@@ -344,10 +414,8 @@ BLE_NAME_PATTERNS = {
     # from Aroma-Link's "Scent " (space); before this entry they fell
     # through to the Aroma-Link default and never answered (#30).
     DeviceType.SCENT_TECH: ["Scent-"],
-    # Bigben Aromasound (MainDeviceLillywood.DEVICE_NAME*). The audio side
-    # of the Lilywood is a separate classic-Bluetooth device named plain
-    # "Lilywood", which never shows up in a BLE scan.
-    DeviceType.AROMASOUND: ["Lilywood-ble", "Lily-ble", "iAroma_ble"],
+    # Bigben Aromasound models are matched by exact name, see
+    # AROMASOUND_MODELS (a "Honey" prefix would catch unrelated devices).
 }
 
 # Aroma-Link name code: the second dot part of "<name>.<code>.<suffix>".

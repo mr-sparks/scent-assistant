@@ -69,7 +69,8 @@ async def async_setup_entry(
         entities.extend(
             ScentTechTimerDays(device, slot) for slot in timer_slots_for(device)
         )
-    if device.device_type == DeviceType.AROMASOUND:
+    # Kumo, Fuji and Lantao have no timer or intermittent mode in the app.
+    if device.device_type == DeviceType.AROMASOUND and device.aromasound_model.has_timer:
         entities.append(AromasoundMistTimerSelect(device, entry))
         entities.append(AromasoundMistModeSelect(device, entry))
     if device.device_type == DeviceType.AROMA_LINK:

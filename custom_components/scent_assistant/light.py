@@ -80,10 +80,10 @@ class ScentimentRgbLight(LightEntity):
 
 
 class AromasoundLight(LightEntity):
-    """Aromasound (Lilywood) lamp: RGB colour or warm white, one at a time.
+    """Aromasound lamp: RGB colour or warm white, one at a time.
 
     HA's WHITE colour mode maps to the warm-white LED; its brightness is
-    sent as F6 (20-255). In RGB mode the brightness is F5 (0-100).
+    sent as F6 (20-255). In RGB mode the brightness is F5 (0-100, Kumo 0-80).
     """
 
     _attr_has_entity_name = True
@@ -127,7 +127,8 @@ class AromasoundLight(LightEntity):
             return state.warm_brightness
         if state.color_brightness is None:
             return None
-        return round(min(state.color_brightness, 100) * 255 / 100)
+        top = self._device.aromasound_model.color_brightness_max
+        return round(min(state.color_brightness, top) * 255 / top)
 
     async def async_turn_on(self, **kwargs) -> None:
         color_mode = None
