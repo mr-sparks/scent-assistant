@@ -582,6 +582,8 @@ BLE_REFRESH_INTERVAL_MIN_SECONDS = 60
 # retries on top of ours, so keeping this low avoids 6-8 rapid connect
 # attempts that can wedge some firmwares.
 BLE_CONNECT_MAX_ATTEMPTS = 2
+# A connect failure that keeps repeating is logged as a warning again after this.
+BLE_CONNECT_WARNING_REPEAT_SECONDS = 3600
 # A connect that finds no connectable scanner, while an advertisement
 # arrived this recently, means only passive scanners hear the device (#47).
 BLE_PASSIVE_ONLY_RECENT_SECONDS = 60

@@ -23,6 +23,7 @@ import homeassistant.helpers.device_registry as dr
 from .const import (
     DOMAIN,
     DeviceType,
+    BLE_CONNECT_WARNING_REPEAT_SECONDS,
     AL_DURATION_LIMITS,
     AL_DURATION_LIMITS_DEFAULT,
     BLE_CONNECT_MAX_ATTEMPTS,
@@ -243,6 +244,7 @@ class ScentDiffuserDevice:
         # retries until it reconnects are debug.
         self._ble_unreachable = False
         self._ble_last_error: str | None = None
+        self._ble_last_warned: tuple[str, float] | None = None
         self._timers_received = asyncio.Event()
         self._timer_write_acked = asyncio.Event()
 
@@ -832,14 +834,25 @@ class ScentDiffuserDevice:
                     and self._hass.state is not CoreState.running
                 )
                 self._ble_last_error = str(err) or type(err).__name__
-                if quiet or self._ble_unreachable:
+                # One warning per outage, but again when the reason changes
+                # or an hour has passed, so a different fault or a
+                # days-long outage still shows at the default log level.
+                warned = self._ble_last_warned
+                repeat = (
+                    self._ble_unreachable
+                    and warned is not None
+                    and warned[0] == self._ble_last_error
+                    and loop.time() - warned[1] < BLE_CONNECT_WARNING_REPEAT_SECONDS
+                )
+                if quiet or repeat:
                     _LOGGER.debug("BLE connect failed for %s: %s", self._ble_name, err)
                 else:
                     _LOGGER.warning(
-                        "BLE connect failed for %s: %s (further failures are logged "
+                        "BLE connect failed for %s: %s (repeats of this are logged "
                         "at debug level until it reconnects)", self._ble_name, err,
                     )
                     self._ble_unreachable = True
+                    self._ble_last_warned = (self._ble_last_error, loop.time())
                 await self._teardown_ble_client()
                 self._ble_last_failure_ts = loop.time()
                 return False
@@ -2040,6 +2053,10 @@ class ScentDiffuserDevice:
                 "(power cycle or a schedule read); keeping %.1f mL",
                 self._ble_name, value, tracked,
             )
+            # Whether this was a reset or a refill, the unit is now at its
+            # saved level. Remember it: without that every later rise would
+            # look like a reset too, and an app refill would never be seen.
+            self._ai_oil_saved = value
             self._ai_oil_follow(tracked, value)
             self._ai_oil_show(updates, tracked)
             return
@@ -2060,17 +2077,28 @@ class ScentDiffuserDevice:
         if max_ml:
             updates["oil_remaining"] = round(100 * level / max_ml)
 
+    @property
+    def ble_connect_diagnostics(self) -> dict:
+        """Connect-failure state and the AI-Diffuser oil tracking, for diagnostics."""
+        data = {
+            "unreachable": self._ble_unreachable,
+            "last_error": self._ble_last_error,
+        }
+        if self._ai_oil_store is not None:
+            data["ai_oil"] = self._ai_oil_data()
+        return data
+
+    def _ai_oil_data(self) -> dict:
+        return {
+            "tracked": self._ai_oil_tracked,
+            "saved": self._ai_oil_saved,
+            "pending": self._ai_oil_pending,
+            "unit_last": self._ai_oil_unit_last,
+        }
+
     def _ai_oil_persist(self) -> None:
         if self._ai_oil_store is not None:
-            self._ai_oil_store.async_delay_save(
-                lambda: {
-                    "tracked": self._ai_oil_tracked,
-                    "saved": self._ai_oil_saved,
-                    "pending": self._ai_oil_pending,
-                    "unit_last": self._ai_oil_unit_last,
-                },
-                60,
-            )
+            self._ai_oil_store.async_delay_save(self._ai_oil_data, 60)
 
     async def async_load_ai_oil(self) -> None:
         """Load the tracked/saved oil levels kept across HA restarts."""
@@ -2573,6 +2601,13 @@ class ScentDiffuserDevice:
 
     async def async_shutdown(self) -> None:
         """Clean up resources."""
+        if self._ai_oil_store is not None:
+            # The delayed save is only flushed when HA stops; a reload
+            # within its minute would lose a refill waiting to be written.
+            try:
+                await self._ai_oil_store.async_save(self._ai_oil_data())
+            except Exception as err:
+                _LOGGER.warning("Could not save the oil level of %s: %s", self._ble_name, err)
         if self._momentary_task and not self._momentary_task.done():
             self._momentary_task.cancel()
         if self._ble_disconnect_task and not self._ble_disconnect_task.done():
