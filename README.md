@@ -56,6 +56,7 @@
 | Home Luxury Scents HLS-450+ | Home Luxury Scents | BLE | Rebadged Scent Marketing AK family |
 | Aromely Aro Max | Aromely | BLE | Power, Fan, daily schedule (work/pause), HVAC scent diffuser |
 | ADS644BT | AI-Diffuser | BLE | Power, schedule window + work/pause of the active slot, all six slots (the app's "Modes") as Schedule 1–6 entities, time sync, oil level/capacity/consumption with Oil Level and Oil Consumption numbers (refills, and the rate the unit counts down with) (HA keeps the level when the unit falls back to its last Oil Set after a power cycle or a schedule read; a refill entered while it is out of reach is written on the next connection; enter refills with the Oil Level number, since a refill made in the app to the same amount as last time looks like such a fallback and is ignored). Oil writes make the unit beep, so they only happen when you set one of these; detected by its `1F71` service UUID. Status and oil are polled every 5 min; the Refresh button re-reads everything. The clock is only set from Sync Time, because setting it makes the unit beep three times |
+| AFT Aroma diffusers (e.g. AF-05S) | AFT Aroma | BLE | Power, Fan, schedule (one of the four device slots), Diffuse Now (test spray), oil level countdown with reset; device PIN asked at setup (default 9999) |
 
 ### Likely Compatible
 

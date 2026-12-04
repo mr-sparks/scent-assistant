@@ -76,6 +76,12 @@ async def async_setup_entry(
             lambda: device.radar_present,
         )
 
+    # AFT Aroma: oil % from the 0xAA device info. It is a countdown the
+    # device keeps (reset to 100 with Reset Oil Level after a refill), not
+    # a measurement (#48).
+    if device.device_type == DeviceType.AFT_AROMA:
+        entities.append(DiffuserOilSensor(device, entry))
+
     if device.device_type in SCENT_MARKETING_TYPES:
         entities.append(DiffuserDetectionDiagnostic(device, entry))
 
