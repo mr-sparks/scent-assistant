@@ -711,6 +711,10 @@ CLOUD_POLL_INTERVAL_SECONDS = 60
 # interval. Five minutes keeps the device's single BLE slot free for the
 # official app ~97% of the time while still tracking oil consumption.
 BLE_REFRESH_INTERVAL_SECONDS = 300
+# Aroma-Link reports phase and remaining time only when asked. Between two
+# reads HA carries the spray/pause cycle forward itself and republishes the
+# running countdown this often (and at every phase change).
+AL_COUNTDOWN_TICK_SECONDS = 30
 # Lowest refresh interval accepted; a lower stored value reads as this.
 BLE_REFRESH_INTERVAL_MIN_SECONDS = 60
 # bleak_retry_connector max-attempts (device connects and the config

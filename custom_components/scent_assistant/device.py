@@ -24,6 +24,7 @@ from .const import (
     DOMAIN,
     DeviceType,
     BLE_CONNECT_WARNING_REPEAT_SECONDS,
+    AL_COUNTDOWN_TICK_SECONDS,
     AL_DURATION_LIMITS,
     AL_DURATION_LIMITS_DEFAULT,
     BLE_CONNECT_MAX_ATTEMPTS,
@@ -89,6 +90,30 @@ DEFAULT_MOMENTARY_SECONDS = 30
 
 class _NoConnectableScanner(BleakError):
     """No connectable adapter or proxy has registered yet (HA startup)."""
+
+
+def advance_cycle(
+    phase: str, remaining: int, work: int | None, pause: int | None, elapsed: float,
+) -> tuple[str, int]:
+    """Carry a spray/pause cycle forward by `elapsed` seconds.
+
+    `phase` ("spraying" or "paused") had `remaining` seconds left when it
+    was reported. With both durations known the cycle keeps alternating;
+    without them the countdown runs out and stays at zero in its phase,
+    since the length of what follows is unknown.
+    """
+    if elapsed < remaining:
+        return phase, int(remaining - elapsed)
+    if not work or not pause or work <= 0 or pause <= 0:
+        return phase, 0
+    lengths = {"spraying": work, "paused": pause}
+    other = {"spraying": "paused", "paused": "spraying"}
+    over = (elapsed - remaining) % (work + pause)
+    phase = other[phase]
+    if over >= lengths[phase]:
+        over -= lengths[phase]
+        phase = other[phase]
+    return phase, int(lengths[phase] - over)
 
 
 class ScentDiffuserDevice:
@@ -199,6 +224,11 @@ class ScentDiffuserDevice:
         # power/phase evidence from that notification.
         self._power_revision = 0
         self._phase_revision = 0
+        # Aroma-Link: the phase and its remaining time as last reported by
+        # the unit, with the monotonic time of that report. The cycle is
+        # carried forward from here between reads (see _cycle_apply).
+        self._cycle_anchor: tuple[str, int, float] | None = None
+        self._cycle_timer = None
         # The two revisions as they stood when the last command was written,
         # i.e. after the connect and its handshake reads.
         self._sent_revisions = (0, 0)
@@ -1353,8 +1383,88 @@ class ScentDiffuserDevice:
         if changed:
             self._ble_state_read = True
             self._ble_last_update = datetime.now().astimezone()
+            if "work_remaining" in updates or "pause_remaining" in updates or "phase" in updates:
+                self._cycle_set_anchor()
 
             self._notify_state_changed()
+
+    # ---- Aroma-Link: local countdown between reads -----------------------
+
+    def _cycle_set_anchor(self) -> None:
+        """Take the unit's report as the new start of the local countdown."""
+        self._cycle_anchor = None
+        state = self._state
+        if (
+            self._ble_address
+            and isinstance(self._protocol, AromaLinkBleProtocol)
+            and state.power is True
+            and state.phase in ("spraying", "paused")
+        ):
+            remaining = (
+                state.work_remaining if state.phase == "spraying" else state.pause_remaining
+            )
+            if remaining is not None:
+                self._cycle_anchor = (state.phase, int(remaining), time.monotonic())
+        self._cycle_schedule()
+
+    def _cycle_apply(self) -> float | None:
+        """Move phase and countdown to now; return the seconds to the next step.
+
+        None ends the local countdown: the unit is off, the last report is
+        too old to extrapolate from, or the schedule window is over. The
+        values then stay as they are until the unit reports again.
+        """
+        anchor = self._cycle_anchor
+        state = self._state
+        if anchor is None or state.power is not True:
+            return None
+        if state.phase not in ("spraying", "paused"):
+            return None
+        phase, remaining, stamp = anchor
+        elapsed = time.monotonic() - stamp
+        # Two missed reads: the unit may have been switched off or changed
+        # in the app, and the clocks drift apart.
+        if elapsed > 2 * self.refresh_interval + 60:
+            return None
+        if self._schedule_window_read and not self._within_window(datetime.now()):
+            return None
+        durations = self._schedule_durations_read
+        work = state.work_seconds if durations else None
+        pause = state.pause_seconds if durations else None
+        now_phase, now_remaining = advance_cycle(phase, remaining, work, pause, elapsed)
+        changed = state.phase != now_phase
+        state.phase = now_phase
+        if now_phase == "spraying":
+            changed |= state.work_remaining != now_remaining
+            state.work_remaining = now_remaining
+        else:
+            changed |= state.pause_remaining != now_remaining
+            state.pause_remaining = now_remaining
+        if changed:
+            self._notify_state_changed()
+        if now_remaining <= 0 and not (work and pause):
+            return None
+        # Wake at the phase change, else at the regular tick.
+        return max(1.0, min(float(AL_COUNTDOWN_TICK_SECONDS), now_remaining + 0.5))
+
+    def _within_window(self, now: datetime) -> bool:
+        state = self._state
+        start = state.start_hour * 60 + state.start_minute
+        end = state.end_hour * 60 + state.end_minute
+        minute = now.hour * 60 + now.minute
+        if start <= end:
+            return start <= minute <= end
+        return minute >= start or minute <= end
+
+    def _cycle_schedule(self) -> None:
+        if self._cycle_timer is not None:
+            self._cycle_timer.cancel()
+            self._cycle_timer = None
+        if self._cycle_anchor is None or self._hass is None:
+            return
+        delay = self._cycle_apply()
+        if delay is not None:
+            self._cycle_timer = self._hass.loop.call_later(delay, self._cycle_schedule)
 
     def _update_device_entry(self) -> None:
         """Write model and firmware to the device registry entry."""
@@ -2868,6 +2978,10 @@ class ScentDiffuserDevice:
                 await self._ai_oil_store.async_save(self._ai_oil_data())
             except Exception as err:
                 _LOGGER.warning("Could not save the oil level of %s: %s", self._ble_name, err)
+        if self._cycle_timer is not None:
+            self._cycle_timer.cancel()
+            self._cycle_timer = None
+        self._cycle_anchor = None
         if self._momentary_task and not self._momentary_task.done():
             self._momentary_task.cancel()
         if self._ble_disconnect_task and not self._ble_disconnect_task.done():
