@@ -319,6 +319,7 @@ register in byte 2; writes put `00` in byte 2 and the sub-command in byte 3.
 | Clock | `07 YYYY MM DD WD HH MM SS` | Year big-endian, weekday 1 = Mon … 7 = Sun. The unit beeps three times on every clock write; reads and connects are silent |
 | Slot | `18 <gear 00/01> <slot 1-6> HH MM HH MM WORK PAUSE 05 0A <off-bit> <gear> 00 00 00 <pump>` | WORK/PAUSE are u16 **big-endian**; off-bit is `00` when enabled, else `1 << (slot-1)` |
 | Day mask | `14 <gear 00/01> <slot> <mask>` | Sent ~1 s after the slot write; bit 0 = Monday … bit 6 = Sunday (`41` = Mon + Sun) |
+| Oil | `19 RATE CUR CAP RATEDEC CURDEC` | The app's Oil Set: u16 BE each; rate and current are integer mL(/h) plus a fraction in 1/10000. The unit counts the oil down in RAM only and returns to this value after a power cycle (and after some app sessions) |
 | Fan | `0B <00/01>` | From the app, not verified |
 
 Values are read back **little-endian** although the app writes them
@@ -350,7 +351,121 @@ table for the mode in use carries a live clock.
 
 Little-endian: rate integer `[3-4]`, current volume `[5-6]` (`FFFF` until a
 fragrance is set in the app), capacity `[7-8]`, rate fraction `[9-10]` in
-1/10000 (so `03 00 … 80 25` = 3.96 mL/h), oil type `[15-16]`.
+1/10000 (so `03 00 … 80 25` = 3.96 mL/h), current fraction `[11-12]`, oil
+type `[15-16]`.
+
+The count-down is right (≈2.7 mL/day on a 5 % duty cycle, matching the
+rate) but lives in RAM: unplugging the unit, or an app session, puts the
+current volume back to the last Oil Set value. So does reading the
+schedule/hardware (`08`/`09`/`06`/`07`, verified with a Refresh: 94 → 95);
+the status (`05`) and oil (`0A`) reads don't. Every `00 19` write makes
+the unit beep (like the clock write), so the integration never writes it
+on its own: it keeps its own level, following the unit's count-downs and
+ignoring a rise that lands on the saved value. Any other rise, or one from
+an empty bottle, is taken as a refill made in the app; a refill in the app
+back to the saved value can't be told from a reset, so refills go through
+the Oil Level number (one write). A refill entered while the unit is out
+of reach is kept and written on the next oil report.
+
+The rate is written in the same frame; typing `3960` for 3.96 mL/h in the
+app's Oil Set makes the unit count ~11 mL off per spray and empty the
+counter within hours, so the integration flags rates above 50 mL/h.
+
+## Aromasound Protocol (Bigben, com.sjty.drone)
+
+Decoded from the official Android app **Aromasound** (package `com.sjty.drone`,
+classes `MainDevice`, its per-model subclasses and `SendData`). Confirmed on a
+Lilywood.
+
+### Advertisement and GATT
+
+- BLE names, matched exactly and case-insensitively like the app's scan filter:
+  see the model table below. The Lilywood speaker is a separate
+  classic-Bluetooth device called `Lilywood` (A2DP only).
+- Service `AE00`; commands written to `AE01`, replies and state notified on `AE02`.
+
+### Frame
+
+```
+AA <cmd> <data: 8 bytes, zero-padded> FF <crc8>
+```
+
+12 bytes. `crc8` is CRC-8/MAXIM (reflected poly `0x8C`, init `0`) over the 11
+preceding bytes. Replies start with `BB`, `DD`, `CC` or `EE` followed by the
+command byte.
+
+### Commands
+
+| Cmd | Function | Data | Reply |
+|---|---|---|---|
+| `F0` | Read light | — | `BB F0` |
+| `F1` | Colour lamp on/off | `01` / `00` | |
+| `F2` | Warm-white lamp on/off | `01` / `00` | |
+| `F3` | Lamp mode | `01` colour / `00` warm | |
+| `F4` | RGB | order per model, see below | |
+| `F5` | Colour brightness | `0`–`100` (Kumo app: `0`–`80`) | |
+| `F6` | Warm-white brightness | `20`–`255` | |
+| `F7` | Mist | `intensity(0–5) on timer mode` | `BB F7` |
+| `FB` | Read mist | — | `DD F7` |
+| `E0` | Set clock | `year(u16 BE) month day hour minute second` | |
+
+### Models
+
+| Model | Names | `F4` order | `F7` intensity | Timer / mode |
+|---|---|---|---|---|
+| Lilywood | `Lilywood-ble`, `Lily-ble`, `iAroma_ble` | `B R G` | `0`–`5` | ✓ |
+| Lampion | `Lampion-ble`, `Lampion_ble` | `B R G` | `1`/`3`/`5` | ✓ |
+| Kumo | `KUMO-ble` | `R G B` | `2`/`4`/`6` | always `00 00` |
+| Fuji | `FUJI-ble` | `R G B` | `2`/`4`/`6` | always `00 00` |
+| Lantao | `Lantao-BLE` | `G R B` | `2`/`4`/`6` | always `00 00` |
+| Symphoney | `Symphoney_ble` | `G R B` | `0`–`5` | ✓ |
+| Honey | `Honey`, `Honey_BLE`, `Honey-BLE` | `G R B` | `0`–`5` | ✓ |
+
+The `BB F0` light reply uses `B R G` on every model. On Kumo and Fuji, byte
+`[2]` can also be `2`–`4` (light effects) and `[9]` is a music-sync flag.
+
+Mist timer: `0` constant, `1` 30 min, `2` 1 h, `3` 2 h, `4` 3 h. Mode: `00`
+continuous, `01` intermittent (15 s on / off). The app also has mist schedules
+(`F8`–`FA`), alarms (`FC`–`FF`) and a volume command (`E3`/`E4`); these are not
+used by the integration.
+
+### Notifications
+
+| Header | Meaning | Bytes |
+|---|---|---|
+| `BB F0` | Light | `[2]` colour mode, `[3]` on, `[4]` B, `[5]` R, `[6]` G, `[7]` colour brightness, `[8]` warm brightness |
+| `BB FB`, `DD F7` | Mist | `[2]` intensity, `[3]` on, `[4]` timer, `[5]` intermittent |
+| `DD F5` | Mist toggled on the unit | `00` off, `01` continuous, `02` intermittent |
+| `DD F6` | Mist timer | `[2]` timer |
+
+---
+
+## Scent Marketing — GW family (EE01 service, framed DP protocol)
+
+Detected by manufacturer ID `0x460C` / `0xF001` (WiFi/cellular variants lead
+with `01/02/03` or `B1/B2` and wrap every payload in XOR-encrypted JSON).
+
+Frames inside the chunked transport: `FF <dp_count>` then per DP either an
+inline value (`<dp_id:u16> <value>`, power/lock) or a composite
+(`<dp_id:u16> AF|BF <len:u16> <payload>`). On the wire each frame is chopped
+into 18-byte chunks prefixed with `(nonce, seq)`; a short (< 20 byte) final
+chunk ends the frame.
+
+Relevant DPs: 1 power (bool), 2 fan, 3 lock, 4 mode/tasks, 8 oil,
+**11 light**, 12 battery, 13 password, 15 customize gear.
+
+**Lamp ON (DP 11, light_type 1):**
+```
+FF 01 00 0B AF 00 02 01 01
+```
+**Lamp OFF:**
+```
+FF 01 00 0B AF 00 02 01 00
+```
+Device reports carry the same DP 11 payload (`[light_type, status]`);
+light_type 1 = on/off (status 1 = on), 3/7 = colour wheel (status 1 or 2 = on).
+
+---
 
 ## Building Packets (Python)
 

@@ -19,13 +19,27 @@ from .const import (
     CONF_CLOUD_PASSWORD,
     CONF_CLOUD_USERNAME,
     CONF_GW_PASSWORD,
+    CONF_AFT_PIN,
 )
 from .device import ScentDiffuserDevice
 
 TO_REDACT = {
     CONF_BLE_ADDRESS, CONF_CLOUD_USERNAME, CONF_CLOUD_PASSWORD,
-    CONF_GW_PASSWORD, "mac_from_adv",
+    CONF_GW_PASSWORD, CONF_AFT_PIN, "mac_from_adv",
 }
+
+
+def _oil_estimate(device) -> dict | None:
+    estimator = getattr(device, "oil_estimator", None) if device else None
+    if estimator is None:
+        return None
+    return {
+        "remaining_ml": round(estimator.remaining_ml, 1),
+        "capacity_ml": estimator.capacity_ml,
+        "full_duty_mlh": estimator.full_duty_mlh,
+        "not_counting_because": estimator.idle_reason,
+        "last_update": estimator.last_update.isoformat() if estimator.last_update else None,
+    }
 
 
 async def async_get_config_entry_diagnostics(
@@ -52,6 +66,11 @@ async def async_get_config_entry_diagnostics(
             "radar_level": s.radar_level,
             "radar_settings": s.radar_settings,
             "level": s.level,
+            "mist_timer": s.mist_timer,
+            "mist_intermittent": s.mist_intermittent,
+            "light_color_mode": s.light_color_mode,
+            "color_brightness": s.color_brightness,
+            "warm_brightness": s.warm_brightness,
             "battery": s.battery,
             "has_battery": s.has_battery,
             "charge_state": s.charge_state,
@@ -121,6 +140,8 @@ async def async_get_config_entry_diagnostics(
             "periodic_refresh": device.supports_periodic_refresh if device else None,
             "initial_state_pending": device.needs_initial_refresh if device else None,
             "silent_state_reads": device.silent_state_reads if device else None,
+            "oil_estimate": _oil_estimate(device),
+            "ble_connect": device.ble_connect_diagnostics if device else None,
             "ak_cy_variant": device.ak_cy_variant if device else None,
             "gw_gear_limits": device.gw_gear_limits if device else None,
             "ai_diffuser_schedule": device.ai_diffuser_schedule if device else None,

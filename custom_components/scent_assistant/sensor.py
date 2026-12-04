@@ -76,6 +76,12 @@ async def async_setup_entry(
             lambda: device.radar_present,
         )
 
+    # AFT Aroma: oil % from the 0xAA device info. It is a countdown the
+    # device keeps (reset to 100 with Reset Oil Level after a refill), not
+    # a measurement (#48).
+    if device.device_type == DeviceType.AFT_AROMA:
+        entities.append(DiffuserOilSensor(device, entry))
+
     if device.device_type in SCENT_MARKETING_TYPES:
         entities.append(DiffuserDetectionDiagnostic(device, entry))
 
@@ -96,6 +102,11 @@ async def async_setup_entry(
         entities.append(DiffuserOilCurrentSensor(device, entry))
         entities.append(DiffuserOilCapacitySensor(device, entry))
         entities.append(DiffuserOilConsumptionSensor(device, entry))
+
+    # Optional oil estimate (off unless enabled in the entry's options).
+    estimator = getattr(device, "oil_estimator", None)
+    if estimator is not None:
+        entities.extend(e for e in estimator.entities() if isinstance(e, SensorEntity))
 
     async_add_entities(entities)
 
@@ -388,15 +399,24 @@ class DiffuserWorkRemainSensor(SensorEntity):
 
     @property
     def native_value(self) -> int | None:
-        return self._device.state.work_remaining
+        state = self._device.state
+        if state.power is not True or state.phase != "spraying":
+            return None
+        return state.work_remaining
 
     @property
     def available(self) -> bool:
+        # Outside the spraying phase the value is unknown, not unavailable:
+        # unavailable is reserved for a device HA cannot reach.
         return self._device.available and self._device.state.work_remaining is not None
 
 
 class DiffuserPauseRemainSensor(SensorEntity):
-    """Remaining seconds of the current pause phase (Aroma-Link 52 0A)."""
+    """Remaining seconds of the current pause phase (Aroma-Link 52 0A).
+
+    The firmware retains both counters outside their corresponding phase, so
+    only expose this snapshot while the same status frame reports a live pause.
+    """
 
     _attr_has_entity_name = True
     _attr_name = "Pause time remaining"
@@ -418,7 +438,10 @@ class DiffuserPauseRemainSensor(SensorEntity):
 
     @property
     def native_value(self) -> int | None:
-        return self._device.state.pause_remaining
+        state = self._device.state
+        if state.power is not True or state.phase != "paused":
+            return None
+        return state.pause_remaining
 
     @property
     def available(self) -> bool:

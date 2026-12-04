@@ -17,6 +17,8 @@ class DeviceType(StrEnum):
     AROMELY_ARO_MAX = "aromely_aro_max"                # Aromely Aro Max (FFE0 service, 55-framed register protocol)
     SCENT_TECH = "scent_tech"                          # YooAI OEM, ScentLab / Scent Tech apps (FFE1, 55 AA … 5A frames)
     AI_DIFFUSER = "ai_diffuser"                        # AI-Diffuser app (com.lm.aidiffuser), Telink 1910/2b10, JSON-wrapped FE EF frames
+    AROMASOUND = "aromasound"                          # Bigben Aromasound app (com.sjty.drone): Lilywood, Kumo, Fuji… ultrasonic diffusers, AE00/AE01/AE02
+    AFT_AROMA = "aft_aroma"                            # AFT Aroma app (AF-05S…; FFF0, FFF3 write / FFF4 notify, BC/CC frames)
 
 
 # ---------------------------------------------------------------------------
@@ -89,7 +91,104 @@ AI_DIFFUSER_SUB_TIME = 0x07        # write: set device clock
 AI_DIFFUSER_SUB_POWER = 0x0E       # write: 00 = run, 01 = stop
 AI_DIFFUSER_SUB_SLOT = 0x18        # write: one schedule slot
 AI_DIFFUSER_SUB_WEEK = 0x14        # write: one slot's day mask
+AI_DIFFUSER_SUB_OIL = 0x19         # write: oil left, capacity, consumption rate
 AI_DIFFUSER_SLOTS = 6
+
+# Bigben Aromasound app (com.sjty.drone, by SJTY): Lilywood, Lampion, Kumo,
+# Fuji, Lantao, Symphoney and Honey ultrasonic diffusers. Commands go to
+# AE01, replies and state changes come back on AE02. Every command is a
+# fixed 12-byte frame "AA <cmd> <8 data bytes, zero-padded> FF <crc8>" where
+# crc8 is the reflected Dallas/Maxim CRC (poly 0x8C, init 0) over the 11
+# bytes before it. Replies start with BB / DD / CC / EE + the command byte.
+AROMASOUND_SERVICE_UUID = "0000ae00-0000-1000-8000-00805f9b34fb"
+AROMASOUND_CHAR_WRITE_UUID = "0000ae01-0000-1000-8000-00805f9b34fb"
+AROMASOUND_CHAR_NOTIFY_UUID = "0000ae02-0000-1000-8000-00805f9b34fb"
+AROMASOUND_FRAME_HEADER = 0xAA
+AROMASOUND_FRAME_TRAILER = 0xFF
+AROMASOUND_CMD_LIGHT_QUERY = 0xF0   # reply BB F0: light state
+AROMASOUND_CMD_COLOR_LIGHT = 0xF1   # 01 on / 00 off
+AROMASOUND_CMD_WARM_LIGHT = 0xF2    # 01 on / 00 off
+AROMASOUND_CMD_LIGHT_MODE = 0xF3    # 01 colour / 00 warm white
+AROMASOUND_CMD_RGB = 0xF4           # byte order depends on the model
+AROMASOUND_CMD_COLOR_BRIGHTNESS = 0xF5  # 0-100 (Kumo app: 0-80)
+AROMASOUND_CMD_WARM_BRIGHTNESS = 0xF6   # 20-255
+AROMASOUND_CMD_MIST = 0xF7          # intensity on timer intermittent
+AROMASOUND_CMD_MIST_QUERY = 0xFB    # reply DD F7 (or BB FB): mist state
+AROMASOUND_CMD_TIME = 0xE0          # year(u16 BE) month day hour minute second
+# F7 timer byte: index into the app's shut-off timer list (R.array.time_set).
+AROMASOUND_MIST_TIMERS = {0: "constant", 1: "30min", 2: "1h", 3: "2h", 4: "3h"}
+AROMASOUND_WARM_BRIGHTNESS_MIN = 20
+
+
+class AromasoundModel:
+    """Per-model differences in the Aromasound app (MainDevice* subclasses).
+
+    levels: "six" = slider 0-5 sent as is (base SprayActivity);
+            "odd" = three steps sent as 1/3/5 (Lampion);
+            "even" = three steps sent as 2/4/6 (Kumo, Fuji, Lantao).
+    rgb_order: F4 byte order (MainDevice.setRgb sends G R B).
+    has_timer: the app offers the shut-off timer and intermittent mode;
+            the Kumo/Fuji/Lantao screens always send 0 / continuous.
+    """
+
+    def __init__(
+        self, name: str, names: tuple[str, ...], *, levels: str = "six",
+        rgb_order: str = "grb", has_timer: bool = True,
+        color_brightness_max: int = 100,
+    ) -> None:
+        self.name = name
+        self.names = names
+        self.levels = levels
+        self.rgb_order = rgb_order
+        self.has_timer = has_timer
+        self.color_brightness_max = color_brightness_max
+
+    @property
+    def level_min(self) -> int:
+        return 0 if self.levels == "six" else 1
+
+    @property
+    def level_max(self) -> int:
+        return 5 if self.levels == "six" else 3
+
+    def level_to_wire(self, level: int) -> int:
+        level = max(self.level_min, min(self.level_max, int(level)))
+        if self.levels == "odd":
+            return level * 2 - 1
+        if self.levels == "even":
+            return level * 2
+        return level
+
+    def level_from_wire(self, value: int) -> int:
+        if self.levels == "six":
+            return min(value, 5)
+        return max(1, min(3, (value + 1) // 2))
+
+
+# Advertised names, matched case-insensitively and exactly like the app's
+# StartActivity scan filter.
+AROMASOUND_MODELS = (
+    AromasoundModel("Lilywood", ("Lilywood-ble", "Lily-ble", "iAroma_ble"), rgb_order="brg"),
+    AromasoundModel("Lampion", ("Lampion-ble", "Lampion_ble"), levels="odd", rgb_order="brg"),
+    AromasoundModel("Kumo", ("KUMO-ble",), levels="even", rgb_order="rgb",
+                    has_timer=False, color_brightness_max=80),
+    AromasoundModel("Fuji", ("FUJI-ble",), levels="even", rgb_order="rgb", has_timer=False),
+    AromasoundModel("Lantao", ("Lantao-BLE",), levels="even", has_timer=False),
+    AromasoundModel("Symphoney", ("Symphoney_ble",)),
+    AromasoundModel("Honey", ("Honey", "Honey_BLE", "Honey-BLE")),
+)
+
+
+def aromasound_model(ble_name: str | None) -> AromasoundModel | None:
+    """The Aromasound model advertising `ble_name`, if any."""
+    if not ble_name:
+        return None
+    lowered = ble_name.strip().lower()
+    for model in AROMASOUND_MODELS:
+        if lowered in (n.lower() for n in model.names):
+            return model
+    return None
+
 
 # Frame: 55 <dir> <reg> <type> [<len> <payload...>] <checksum>
 # checksum = sum of every byte after the 0x55 header, mod 256.
@@ -99,7 +198,7 @@ AROMELY_DIR_NOTIFY = 0x11   # device -> app
 AROMELY_TYPE_READ = 0x00    # read request (no length/payload follows)
 AROMELY_TYPE_DATA = 0x05    # data write / response (length + payload follow)
 # Registers
-AROMELY_REG_TIME = 0x00         # time sync: 20 HH MM SS (BCD)
+AROMELY_REG_TIME = 0x00         # time sync: <day flag> HH MM SS (binary)
 AROMELY_REG_SCHED_WRITE = 0x01  # write schedule slot 1
 AROMELY_REG_FAN = 0x06          # fan mode (0=off, 1=low, 2=full)
 AROMELY_REG_SESSION = 0x07      # session start (07 05 01 01)
@@ -290,6 +389,42 @@ SM_GW_ALT_NOTIFY_UUID = "0000ff02-0000-1000-8000-00805f9b34fb"
 SM_GW_ALT_WRITE_UUID = "0000ff03-0000-1000-8000-00805f9b34fb"
 
 # ---------------------------------------------------------------------------
+# AFT Aroma (com.mingmao.aifeita / com.findn.aifeita) — AF-05S and siblings
+# ---------------------------------------------------------------------------
+# Decoded from the decompiled official Android app (BleConfig /
+# CommandManager / BleManager), confirmed on an AF-05S (#48). Same FFF0
+# service as Aroma-Link but a different layout: write FFF3, notify FFF4
+# (the app falls back to notifying on FFF3 when FFF4 is absent).
+AFT_SERVICE_UUID = "0000fff0-0000-1000-8000-00805f9b34fb"
+AFT_CHAR_WRITE_UUID = "0000fff3-0000-1000-8000-00805f9b34fb"
+AFT_CHAR_NOTIFY_UUID = "0000fff4-0000-1000-8000-00805f9b34fb"
+# Advertised 16-bit service: 0x17 0xB7..0xBA in the scan record, i.e.
+# 0xB717 (app type 1, e.g. AF-05S) .. 0xBA17 (type 4). The app accepts only
+# these; the local name is user-renamable (6 bytes), so this is the key.
+AFT_ADV_SERVICE_UUIDS = (
+    "0000b717-0000-1000-8000-00805f9b34fb",
+    "0000b817-0000-1000-8000-00805f9b34fb",
+    "0000b917-0000-1000-8000-00805f9b34fb",
+    "0000ba17-0000-1000-8000-00805f9b34fb",
+)
+# Frame: <hdr> <cmd> <len> <payload...> <checksum>
+# checksum = sum of every preceding byte (header included), mod 256.
+AFT_HEADER_WRITE = 0xBC     # app -> device
+AFT_HEADER_NOTIFY = 0xCC    # device -> app
+AFT_CMD_TIME = 0x01         # yy yy MM dd HH mm ss wd(1=Mon..7=Sun)
+AFT_CMD_WORK_MODE = 0x02    # slot sH sM eH eM work/5 pause/5 daymask enabled
+AFT_CMD_FAN = 0x03
+AFT_CMD_POWER = 0x04
+AFT_CMD_TEST_SPRAY = 0x05   # one test spray ("Diffuse Now")
+AFT_CMD_RESET_OIL = 0x07    # reply payload[0] = new level (100); oil % is a countdown
+AFT_CMD_DEVICE_INFO = 0xAA  # -> oil% spraying power fan link ? sH sM eH eM work/5 pause/5
+AFT_CMD_WORK_MODE_INFO = 0xBB  # -> one 0x02 frame per schedule slot
+AFT_CMD_CHECK_PIN = 0xF1    # 3-byte big-endian PIN; reply payload[0] == 1 means OK
+AFT_DEFAULT_PIN = 9999
+AFT_SLOT_COUNT = 4          # the device holds 4 schedule slots; HA manages one
+AFT_DURATION_STEP = 5       # work/pause are sent in 5-second units (one byte)
+
+# ---------------------------------------------------------------------------
 # BLE name patterns for device detection
 # ---------------------------------------------------------------------------
 
@@ -302,7 +437,10 @@ BLE_NAME_PATTERNS = {
     # Most Aro Max units advertise a per-unit serial as the local name and
     # are detected via the AF30 service / manufacturer data instead, but
     # some expose "DiffuserAroMax" directly — match that as a fallback.
-    DeviceType.AROMELY_ARO_MAX: ["DiffuserAroMax", "DiffuserAro"],
+    # "YGZK-XXJ-" — Aromely Aro Pro (e.g. "YGZK-XXJ-V3TJ-0123456789AB").
+    # It speaks the same FFE0 55-framed protocol, but advertises neither
+    # the AF30 service nor "AroMax" in its manufacturer data.
+    DeviceType.AROMELY_ARO_MAX: ["DiffuserAroMax", "DiffuserAro", "YGZK-XXJ-"],
     # "SA_" — Scent Marketing AK sold under other brands (AromaTech
     # Ambience SA_AT600, #29). Normally these are identified by their
     # manufacturer data, but some units advertise none at all: just the
@@ -317,6 +455,8 @@ BLE_NAME_PATTERNS = {
     # from Aroma-Link's "Scent " (space); before this entry they fell
     # through to the Aroma-Link default and never answered (#30).
     DeviceType.SCENT_TECH: ["Scent-"],
+    # Bigben Aromasound models are matched by exact name, see
+    # AROMASOUND_MODELS (a "Honey" prefix would catch unrelated devices).
 }
 
 # Aroma-Link name code: the second dot part of "<name>.<code>.<suffix>".
@@ -571,6 +711,10 @@ CLOUD_POLL_INTERVAL_SECONDS = 60
 # interval. Five minutes keeps the device's single BLE slot free for the
 # official app ~97% of the time while still tracking oil consumption.
 BLE_REFRESH_INTERVAL_SECONDS = 300
+# Aroma-Link reports phase and remaining time only when asked. Between two
+# reads HA carries the spray/pause cycle forward itself and republishes the
+# running countdown this often (and at every phase change).
+AL_COUNTDOWN_TICK_SECONDS = 30
 # Lowest refresh interval accepted; a lower stored value reads as this.
 BLE_REFRESH_INTERVAL_MIN_SECONDS = 60
 # bleak_retry_connector max-attempts (device connects and the config
@@ -578,6 +722,8 @@ BLE_REFRESH_INTERVAL_MIN_SECONDS = 60
 # retries on top of ours, so keeping this low avoids 6-8 rapid connect
 # attempts that can wedge some firmwares.
 BLE_CONNECT_MAX_ATTEMPTS = 2
+# A connect failure that keeps repeating is logged as a warning again after this.
+BLE_CONNECT_WARNING_REPEAT_SECONDS = 3600
 # A connect that finds no connectable scanner, while an advertisement
 # arrived this recently, means only passive scanners hear the device (#47).
 BLE_PASSIVE_ONLY_RECENT_SECONDS = 60
@@ -627,6 +773,8 @@ CONF_REFRESH_INTERVAL = "refresh_interval"
 # firmware sometimes ships locked; setting this lets the device accept
 # our control commands).
 CONF_GW_PASSWORD = "gw_password"
+CONF_AFT_PIN = "aft_pin"
+CONF_AFT_SLOT = "aft_slot"      # AFT schedule slot HA manages, fixed once chosen
 
 # ---------------------------------------------------------------------------
 # Defaults
@@ -636,3 +784,28 @@ DEFAULT_WORK_DURATION = 10    # seconds
 DEFAULT_PAUSE_DURATION = 120  # seconds
 DEFAULT_CONNECT_TIMEOUT = 15  # BLE connect seconds
 DEFAULT_RECONNECT_DELAY = 30  # seconds between reconnect attempts
+
+# ---------------------------------------------------------------------------
+# Estimated oil (optional, per entry)
+# ---------------------------------------------------------------------------
+CONF_OIL_ESTIMATION_ENABLED = "oil_estimation_enabled"
+CONF_OIL_BOTTLE_CAPACITY_ML = "oil_bottle_capacity_ml"
+CONF_OIL_FULL_DUTY_MLH = "oil_full_duty_consumption_mlh"
+CONF_OIL_LOW_THRESHOLD_PERCENT = "oil_low_threshold_percent"
+DEFAULT_OIL_ESTIMATION_ENABLED = False
+DEFAULT_OIL_BOTTLE_CAPACITY_ML = 1000.0
+DEFAULT_OIL_FULL_DUTY_CONSUMPTION_MLH = 2.25
+DEFAULT_OIL_LOW_THRESHOLD_PERCENT = 10.0
+# Families the estimate is offered for: one schedule whose window and
+# work/pause durations HA knows. Left out are families with several
+# independent timers (Scent Tech, AI-Diffuser), with their own oil count
+# (AI-Diffuser, AFT Aroma) or without a schedule in HA (Scentiment,
+# Aromasound).
+OIL_ESTIMATE_TYPES = frozenset({
+    DeviceType.AROMA_LINK,
+    DeviceType.TUYA_BLE,
+    DeviceType.SCENT_MARKETING_AK,
+    DeviceType.SCENT_MARKETING_GW,
+    DeviceType.SCENT_MARKETING_GW_XOR,
+    DeviceType.AROMELY_ARO_MAX,
+})

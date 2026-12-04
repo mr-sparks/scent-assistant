@@ -47,3 +47,21 @@ An invalid checksum, incomplete or oversized table, or another register's
 report cannot confirm a match. The protocol comparison does not establish
 report freshness or change any Home Assistant read/write behavior; a caller
 must acquire a fresh report separately.
+
+## Home Assistant tests (`tests/ha/`)
+
+The tests above load single modules against stubs. `tests/ha/` runs the
+whole integration inside a real Home Assistant core with Bluetooth mocked:
+every device family is set up, diagnosed and unloaded, the options flow and
+the oil estimate are driven through the UI flow, Bluetooth discovery is
+exercised, and captured frames are fed to the entities. No Bluetooth
+hardware and no network are used.
+
+They need Home Assistant itself, so they are not part of the `unittest`
+run. With Python 3.13:
+
+```sh
+uv venv --python 3.13 .venv-ha
+uv pip install --python .venv-ha/bin/python -r tests/ha/requirements.txt
+.venv-ha/bin/python -m pytest -c tests/ha/pytest.ini tests/ha -q
+```

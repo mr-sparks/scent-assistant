@@ -23,7 +23,7 @@ async def async_setup_entry(
 ) -> None:
     """Set up time entities."""
     device: ScentDiffuserDevice = hass.data[DOMAIN][entry.entry_id]
-    if device.device_type == DeviceType.SCENTIMENT:
+    if device.device_type in (DeviceType.SCENTIMENT, DeviceType.AROMASOUND):
         return
     # Scent Tech has five independent timers instead of one window.
     if device.device_type == DeviceType.SCENT_TECH:

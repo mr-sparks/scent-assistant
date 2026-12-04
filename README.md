@@ -55,7 +55,8 @@
 | Scent Marketing diffusers (SA_* series) | Scent Marketing | BLE | V2 + V3 variants; Power, Fan, Program switch, intensity, schedule read-back |
 | Home Luxury Scents HLS-450+ | Home Luxury Scents | BLE | Rebadged Scent Marketing AK family |
 | Aromely Aro Max | Aromely | BLE | Power, Fan, daily schedule (work/pause), HVAC scent diffuser |
-| ADS644BT | AI-Diffuser | BLE | Power, schedule window + work/pause of the active slot, all six slots (the app's "Modes") as Schedule 1–6 entities, time sync, oil level/capacity/consumption; detected by its `1F71` service UUID. Status and oil are polled every 5 min; the Refresh button re-reads everything. The clock is only set from Sync Time, because setting it makes the unit beep three times |
+| ADS644BT | AI-Diffuser | BLE | Power, schedule window + work/pause of the active slot, all six slots (the app's "Modes") as Schedule 1–6 entities, time sync, oil level/capacity/consumption with Oil Level and Oil Consumption numbers (refills, and the rate the unit counts down with) (HA keeps the level when the unit falls back to its last Oil Set after a power cycle or a schedule read; a refill entered while it is out of reach is written on the next connection; enter refills with the Oil Level number, since a refill made in the app to the same amount as last time looks like such a fallback and is ignored). Oil writes make the unit beep, so they only happen when you set one of these; detected by its `1F71` service UUID. Status and oil are polled every 5 min; the Refresh button re-reads everything. The clock is only set from Sync Time, because setting it makes the unit beep three times |
+| AFT Aroma diffusers (e.g. AF-05S) | AFT Aroma | BLE | Power, Fan, schedule (one of the four device slots), Diffuse Now (test spray), oil level countdown with reset; device PIN asked at setup (default 9999) |
 
 ### Likely Compatible
 
@@ -63,7 +64,21 @@ Most waterless cold-air nebulizing scent/aroma diffusers that use the **Aroma-Li
 
 Diffusers whose Bluetooth name has the form `<name>.<code>.<suffix>`, with a code from `A0` to `A8` (for example `Kitchen.A5.WIFI`), are discovered automatically when they advertise the Aroma-Link VER data, and are marked ✓ in the Bluetooth scan otherwise.
 
-**New in 1.2.3:** diffusers that advertise as `Scent-…` and use the **ScentLab** or **Scent Tech** app (YooAI OEM — e.g. Magnifiscent ZenPlug / Grasse Aroma GAH-04P, `Scent-B501F`, AromaDiffusing Mini Pro, unbranded `Scent-BG101W`). Power, all five schedules and time sync are implemented from protocol work by the community and confirmed on a `Scent-B501F` and a Mini Pro; reports from other models are welcome.
+**New in 1.2.3:** diffusers that advertise as `Scent-…` and use the **ScentLab** or **Scent Tech** app (YooAI OEM — e.g. Magnifiscent ZenPlug / Grasse Aroma GAH-04P, `Scent-B501F`, AromaDiffusing Mini Pro, unbranded `Scent-BG101W`). Power, all five schedules and time sync are implemented from protocol work by the community and confirmed on a `Scent-B501F`, a Mini Pro and a ZenPlug / GAH-04P (power); reports from other models are welcome.
+
+**Bigben Aromasound** ultrasonic diffusers (the **Aromasound** app): mist on/off and intensity, the lamp (RGB colour or warm white, with brightness) and time sync; plus the shut-off timer and continuous/intermittent mode on the models whose app screen has them. Confirmed on a **Lilywood** (`Lilywood-ble`); the other models the app drives are matched by their BLE name and use its per-model settings, but are untested:
+
+| Model | BLE name | Intensity | Timer / mode |
+|---|---|---|---|
+| Lilywood (Lily, iAroma) | `Lilywood-ble`, `Lily-ble`, `iAroma_ble` | 0–5 | ✓ |
+| Lampion | `Lampion-ble`, `Lampion_ble` | 1–3 | ✓ |
+| Kumo | `KUMO-ble` | 1–3 | — |
+| Fuji | `FUJI-ble` | 1–3 | — |
+| Lantao | `Lantao-BLE` | 1–3 | — |
+| Symphoney | `Symphoney_ble` | 0–5 | ✓ |
+| Honey | `Honey`, `Honey_BLE`, `Honey-BLE` | 0–5 | ✓ |
+
+The built-in speaker is a separate classic-Bluetooth (A2DP) device and is not controlled here.
 
 > **Have a working device not listed here?** Please [open an issue](https://github.com/mr-sparks/scent-assistant/issues) to let us know!
 
@@ -132,6 +147,19 @@ Home Assistant reads an Aroma-Link diffuser added over Bluetooth every 300 secon
 
 ---
 
+### Estimated oil (optional)
+
+For diffusers that don't report an oil level, the entry's options (**Settings → Devices & Services → Scent Assistant → Configure**) offer **Estimate the remaining oil**, with the bottle capacity, the consumption while spraying (mL/h) and a low-oil threshold. Switched on, it adds:
+
+| Entity | Type | Description |
+|--------|------|-------------|
+| Estimated oil remaining | Sensor | Calculated volume in mL; the attribute `not_counting_because` says why it is standing still (off, schedule disabled, schedule not read…) |
+| Estimated oil volume | Number | Correct the estimate by hand |
+| Reset estimated oil | Button | Set the estimate to the bottle capacity after a refill |
+| Estimated oil low | Binary sensor | On below the threshold |
+
+It is a calculation, not a measurement: time the diffuser is on inside its schedule window, times its work/pause ratio, times the consumption you entered. Changes made on the unit or in its app are only seen once Home Assistant reads them, and time while Home Assistant is not running is not counted. Offered for Aroma-Link, Aroma Buddy (Tuya), Scent Marketing and Aromely; not for Scent Tech, AI-Diffuser, AFT Aroma, Scentiment and Aromasound. Based on #75 by @rwalker777.
+
 ## &#x1F3AE; Entities
 
 The set of entities depends on which device family is connected.
@@ -189,6 +217,18 @@ The set of entities depends on which device family is connected.
 | Oil remaining | Sensor | Fragrance level percentage (V3 models with an oil sensor) |
 | Oil remaining (ml) / Oil capacity | Sensor | Current and total fragrance volume (V3) |
 | Oil consumption / Oil days remaining | Sensor | Usage rate and estimated days left (V3; days computed in Custom mode) |
+
+### Scent Marketing GW family
+
+Detected by manufacturer data (IDs `0x460C` / `0xF001`), e.g. Jcloud JC-A311. Entities over BLE:
+
+| Entity | Type | Description |
+|--------|------|-------------|
+| Lamp | Switch | Auxiliary LED lamp (DP 11 light); appears once the unit has reported a lamp, not on the encrypted variant yet |
+| Child Lock | Switch | Lock physical buttons (DP 3) |
+| Detection diagnostic | Sensor | Advertisement metadata (PID, WiFi flag, …) |
+
+Schedules are written with the `scent_assistant.set_schedule` service (DP 4 tasks + DP 15 customize gear).
 
 ### Scent Tech / ScentLab (`Scent-…`)
 
@@ -350,6 +390,7 @@ This integration was built by reverse engineering the BLE protocols of both devi
 | Scent Marketing AK | `8F` login (PIN 8888) + `2A`/`4A` schedule | None (length-framed) | Power, Fan, Program, schedule read-back; V2 + V3 variants |
 | Aromely Aro Max | `55 <dir> <reg> <type> [len payload]` on FFE0/FFE1/FFE2 | Sum mod 256 | Power, fan, daily schedule (work/pause as u16 seconds) |
 | Scent Tech / ScentLab | `55 AA <len> <cmd> … <chk> 5A` on FFE1 (write + notify) | Negated sum | Power, five schedules (16-byte records), time sync, optional password |
+| Aromasound | `AA <cmd> <8 bytes> FF <crc>` on AE01, replies on AE02 | CRC-8/MAXIM | Mist (on, intensity, timer, mode), RGB / warm-white lamp, time sync |
 | AI-Diffuser | JSON envelope carrying a 24-byte `FE EF … EF FF` frame on Telink `2B10` (write + notify) | None (fixed length) | Power, active schedule slot, time sync, oil |
 
 ---

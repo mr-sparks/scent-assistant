@@ -44,12 +44,23 @@ async def async_setup_entry(
     if device.device_type in SCENT_MARKETING_TYPES and not is_cloud:
         entities.append(DiffuserLockSwitch(device, entry))
         if device.device_type == DeviceType.SCENT_MARKETING_AK:
-            # The AK control bitmask carries a lamp bit we can drive
-            # without any extra protocol work. (The fan switch is already
-            # added above via `device.fan_present`, which is True for AK;
-            # appending it here too would register a second entity with the
-            # same `_fan` unique_id and HA would reject the duplicate.)
+            # AK: the control bitmask carries a lamp bit.
+            # (The fan switch is already added above via `device.fan_present`,
+            # which is True for AK; appending it here too would register a
+            # second entity with the same `_fan` unique_id and HA would
+            # reject the duplicate.)
             entities.append(DiffuserLampSwitch(device, entry))
+        elif device.device_type == DeviceType.SCENT_MARKETING_GW:
+            # GW: DP 11 (light). Not every GW unit has a lamp, so the
+            # switch appears once the unit has reported DP 11. The
+            # encrypted variant is left out until its write is confirmed
+            # on hardware.
+            add_when_present(
+                hass, entry, device, async_add_entities,
+                [DiffuserLampSwitch(device, entry)],
+                lambda: True if device.state.light_on is not None else None,
+            )
+        if device.device_type == DeviceType.SCENT_MARKETING_AK:
             # V3 AK devices have a separate program-enabled toggle that
             # is distinct from Power. We register the entity for every
             # AK device but make it unavailable on V2 (where it would
@@ -205,7 +216,7 @@ class DiffuserScheduleSwitch(_PendingSwitch):
 
 
 class DiffuserLampSwitch(_PendingSwitch):
-    """Auxiliary LED / lamp switch (Scent Marketing AK family)."""
+    """Auxiliary LED / lamp switch (Scent Marketing AK lamp-bit, GW DP-11 light)."""
 
     _attr_has_entity_name = True
     _attr_name = "Lamp"

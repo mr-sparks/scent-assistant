@@ -63,6 +63,12 @@ from .const import (
     SCENT_TECH_RESP_WRITE_TIMER, SCENT_TECH_RESP_PW_QUERY,
     SCENT_TECH_RESP_PW_SUBMIT, SCENT_TECH_ACTION_POWER,
     SCENT_TECH_TIMER_RECORD_SIZE,
+    AFT_SERVICE_UUID, AFT_CHAR_WRITE_UUID, AFT_CHAR_NOTIFY_UUID,
+    AFT_ADV_SERVICE_UUIDS, AFT_HEADER_WRITE, AFT_HEADER_NOTIFY,
+    AFT_CMD_TIME, AFT_CMD_WORK_MODE, AFT_CMD_FAN, AFT_CMD_POWER,
+    AFT_CMD_TEST_SPRAY, AFT_CMD_RESET_OIL, AFT_CMD_DEVICE_INFO,
+    AFT_CMD_WORK_MODE_INFO, AFT_CMD_CHECK_PIN, AFT_DEFAULT_PIN,
+    AFT_SLOT_COUNT, AFT_DURATION_STEP,
     AROMELY_FRAME_HEADER, AROMELY_DIR_WRITE, AROMELY_DIR_NOTIFY,
     AROMELY_TYPE_READ, AROMELY_TYPE_DATA,
     AROMELY_REG_TIME, AROMELY_REG_SCHED_WRITE, AROMELY_REG_FAN,
@@ -72,7 +78,14 @@ from .const import (
     AI_DIFFUSER_CMD_STATUS, AI_DIFFUSER_CMD_GEAR, AI_DIFFUSER_CMD_CUSTOM,
     AI_DIFFUSER_CMD_HARDWARE, AI_DIFFUSER_CMD_WEEK, AI_DIFFUSER_CMD_OIL,
     AI_DIFFUSER_SUB_TIME, AI_DIFFUSER_SUB_POWER, AI_DIFFUSER_SUB_SLOT,
-    AI_DIFFUSER_SUB_WEEK, AI_DIFFUSER_SLOTS,
+    AI_DIFFUSER_SUB_WEEK, AI_DIFFUSER_SUB_OIL, AI_DIFFUSER_SLOTS,
+    AROMASOUND_SERVICE_UUID, AROMASOUND_CHAR_WRITE_UUID, AROMASOUND_CHAR_NOTIFY_UUID,
+    AROMASOUND_FRAME_HEADER, AROMASOUND_FRAME_TRAILER,
+    AROMASOUND_CMD_LIGHT_QUERY, AROMASOUND_CMD_COLOR_LIGHT, AROMASOUND_CMD_WARM_LIGHT,
+    AROMASOUND_CMD_LIGHT_MODE, AROMASOUND_CMD_RGB, AROMASOUND_CMD_COLOR_BRIGHTNESS,
+    AROMASOUND_CMD_WARM_BRIGHTNESS, AROMASOUND_CMD_MIST, AROMASOUND_CMD_MIST_QUERY,
+    AROMASOUND_CMD_TIME, AROMASOUND_MIST_TIMERS, AROMASOUND_MODELS,
+    AROMASOUND_WARM_BRIGHTNESS_MIN, AromasoundModel, aromasound_model,
     BLE_NAME_PATTERNS,
     AL_NAME_CODES,
     TUYA_HEADER, TUYA_VERSION,
@@ -210,6 +223,15 @@ class DiffuserState:
     slot_level: int | None = None
     # Aroma-Link 0A [47..48]: deviceCode.
     device_code: int | None = None
+    # Aromasound (Lilywood): mist shut-off timer index (AROMASOUND_MIST_TIMERS)
+    # and intermittent ("15 s on / off") mode; the intensity uses `level`.
+    mist_timer: int | None = None
+    mist_intermittent: bool | None = None
+    # Aromasound light: one lamp that is either colour (RGB, uses rgb_on /
+    # rgb_color) or warm white. True = colour mode.
+    light_color_mode: bool | None = None
+    color_brightness: int | None = None   # 0-100
+    warm_brightness: int | None = None    # 20-255
 
 
 @dataclass
@@ -935,13 +957,21 @@ class AromelyAroMaxProtocol(BleProtocol):
         return self._frame(AROMELY_REG_SESSION, bytes([0x01]))
 
     def build_time_sync(self, now: datetime | None = None) -> bytes:
-        """Time sync: `00 05 04 20 HH MM SS` with HH/MM/SS in BCD."""
+        """Time sync: `00 05 04 <day flag> HH MM SS`, plain binary.
+
+        The day flag is one bit per weekday, Monday = 0x01 up to Sunday
+        = 0x40. Both app captures in #4 were taken on a Saturday
+        (`20 13 23 20` = 19:35:32, `20 14 14 00` = 20:20:00, matching the
+        capture file times), and a Sunday trace in #79 reads
+        `40 0E 1F 32` = 14:31:50. Earlier versions took the leading 0x20
+        for a constant and the rest for BCD, which set the unit's clock
+        to Saturday and to the wrong time of day.
+        """
         if now is None:
             now = datetime.now()
-        bcd = lambda v: (((v // 10) << 4) | (v % 10)) & 0xFF
         return self._frame(
             AROMELY_REG_TIME,
-            bytes([0x20, bcd(now.hour), bcd(now.minute), bcd(now.second)]),
+            bytes([1 << now.weekday(), now.hour, now.minute, now.second]),
         )
 
     def build_read_queries(self) -> list[bytes]:
@@ -1672,6 +1702,18 @@ class ScentMarketingAkProtocol(BleProtocol):
             # state. So on V3 we only trust the ONOFF + LOCK bits and
             # leave fan/lamp to the authoritative 4A schedule frame.
             is_v3_frame = len(data) >= 3
+            if is_v3_frame and self._cy_variant:
+                # CY firmware: `4D <power> FF`. The mask byte is always
+                # FF, the byte before it is the power state (A305M, #69:
+                # `2D 28` -> `4D 00 FF`, `2D 29` -> `4D 01 FF`). Nothing
+                # in this frame says anything about the lock, so leave it
+                # alone; a lock bit taken from FF also ended up in every
+                # power command as `2D 29` instead of the app's `2D 09`.
+                power = data[1] != 0
+                self._ctrl_bits[SM_AK_CTRL_BIT_ONOFF] = power
+                result["power"] = power
+                result["phase"] = "idle" if power else "off"
+                return result
             mask = data[2] & 0xFF if is_v3_frame else data[1] & 0xFF
             self._ctrl_bits[SM_AK_CTRL_BIT_ONOFF] = bool(mask & (1 << SM_AK_CTRL_BIT_ONOFF))
             self._ctrl_bits[SM_AK_CTRL_BIT_LOCK] = bool(mask & (1 << SM_AK_CTRL_BIT_LOCK))
@@ -1839,9 +1881,15 @@ class ScentMarketingAkProtocol(BleProtocol):
                 # ID when genuinely live, 0 otherwise); data[6] = EE, whose
                 # bit1 (0x02) carries enabled. @Mins95's V3 uses 0x03/0x01,
                 # christiandion's Flair 0x07/0x05 — same bit1 meaning.
+                # CY firmware fills data[4] only while the slot is
+                # running right now (unit on and inside its window), so
+                # there the enable bit alone decides; otherwise Program
+                # reads "off" whenever the unit is off or idle (#69).
                 active_slot = data[4] != 0
                 ee_enabled = bool(data[6] & 0x02)
-                result["schedule_enabled"] = active_slot and ee_enabled
+                result["schedule_enabled"] = ee_enabled and (
+                    active_slot or self._cy_variant
+                )
 
         elif op == SM_AK_RESP_DEVICE_NAME_V3 and len(data) >= 2:
             # V3 reply to C6: `42 <utf8 name bytes…>`. Name is variable
@@ -2486,6 +2534,15 @@ class ScentMarketingGwXorProtocol(ScentMarketingGwProtocol):
         dp_json = self._dp_to_json(SM_GW_DP_LOCK, 1 if on else 0, SM_GW_TYPE_LOCK)
         return self.encrypt(self._wrap_for_wire(dp_json))
 
+    def build_light(self, on: bool, light_type: int = 1) -> bytes:
+        # DP-11 light, same 2-byte payload as the plain GW binary frame
+        # ([light_type, on/off]) — in the app's JSON write path a composite
+        # (0xAF) value travels as a hex string (mirrors writeDeviceProperty();
+        # not yet verified on XOR hardware).
+        payload = bytes([light_type & 0xFF, 0x01 if on else 0x00])
+        dp_json = self._dp_to_json(SM_GW_DP_LIGHT, payload.hex(), SM_GW_TYPE_BINARY)
+        return self.encrypt(self._wrap_for_wire(dp_json))
+
     def build_query(self) -> bytes:
         # The device emits state automatically; an explicit query is not
         # part of the WiFi-XOR protocol. We still send something to nudge
@@ -2535,6 +2592,23 @@ class ScentMarketingGwXorProtocol(ScentMarketingGwProtocol):
                 result["phase"] = "idle" if result["power"] else "off"
             elif dp_id == SM_GW_DP_LOCK:
                 result["lock"] = bool(int(value)) if value not in (None, "") else False
+            elif dp_id == SM_GW_DP_LIGHT:
+                raw = value
+                if isinstance(raw, str):
+                    try:
+                        raw = bytes.fromhex(raw)
+                    except ValueError:
+                        raw = b""
+                if isinstance(raw, (list, tuple)):
+                    raw = bytes(raw)
+                if isinstance(raw, (bytes, bytearray)) and len(raw) >= 2:
+                    light_type, light_status = raw[0] & 0xFF, raw[1] & 0xFF
+                    if light_type == 1:
+                        result["light_on"] = light_status == 1
+                    elif light_type in (3, 7):
+                        result["light_on"] = light_status in (1, 2)
+                    else:
+                        result["light_on"] = False
             elif dp_id == SM_GW_DP_BATTERY:
                 try:
                     result["battery"] = int(value, 16) if isinstance(value, str) else int(value)
@@ -2827,6 +2901,8 @@ class AiDiffuserProtocol(BleProtocol):
         # 5-minute refresh, commands) only send what they need, which also
         # leaves fewer frames to lose on a weak link.
         self.full_read_needed = True
+        self.oil_speed: tuple[int, int] | None = None
+        self.oil_capacity: int | None = None
         # Set when a week (09) / schedule table (06, 07) reply is decoded;
         # cleared by begin_schedule_read() before a read-modify-write.
         self._week_fresh = False
@@ -2934,6 +3010,33 @@ class AiDiffuserProtocol(BleProtocol):
             self._read(AI_DIFFUSER_CMD_OIL),
             self._read(AI_DIFFUSER_CMD_STATUS),
         ]
+
+    def build_oil_set(self, current_ml: float, rate_mlh: float | None = None) -> bytes:
+        """Set the oil left in the bottle (00 19, the app's Oil Set "save").
+
+        Carries the consumption rate and capacity too: the rate as last
+        read unless `rate_mlh` is given, the capacity as last read.
+        Values go out big-endian like the app's (read back LE).
+        The unit returns to the last value set this way after a power
+        cycle, which is why device.py restores the tracked level.
+        """
+        if self.oil_speed is None or self.oil_capacity is None:
+            raise ValueError("oil settings not read yet")
+        if rate_mlh is None:
+            speed, speed_dec = self.oil_speed
+        else:
+            speed = int(rate_mlh)
+            speed_dec = int(round((rate_mlh - speed) * 10000))
+            if speed_dec >= 10000:
+                speed, speed_dec = speed + 1, 0
+        current_ml = max(0.0, min(float(self.oil_capacity), float(current_ml)))
+        whole = int(current_ml)
+        frac = int(round((current_ml - whole) * 10000))
+        if frac >= 10000:
+            whole, frac = whole + 1, 0
+        values = (speed, whole, self.oil_capacity, speed_dec, frac)
+        payload = [b for v in values for b in ((v >> 8) & 0xFF, v & 0xFF)]
+        return self._envelope(self._frame(0x00, AI_DIFFUSER_SUB_OIL, *payload))
 
     def build_power(self, on: bool) -> bytes:
         # Verified on an ADS644BT: 00 starts the program, 01 stops it.
@@ -3173,14 +3276,20 @@ class AiDiffuserProtocol(BleProtocol):
     def _decode_oil(self, f: list[int]) -> dict:
         out: dict = {}
         current = self._le16(f[5], f[6])
+        current_dec = self._le16(f[11], f[12])
         capacity = self._le16(f[7], f[8])
-        if current != 0xFFFF:
-            out["oil_current_ml"] = current
-        if capacity not in (0, 0xFFFF):
-            out["oil_max_ml"] = capacity
         speed = self._le16(f[3], f[4])
         decimal = self._le16(f[9], f[10])
-        if speed != 0xFFFF and decimal != 0xFFFF:
+        # Kept for the oil write (00 19), which carries all of them.
+        self.oil_speed = (speed, decimal) if speed != 0xFFFF and decimal != 0xFFFF else None
+        self.oil_capacity = capacity if capacity not in (0, 0xFFFF) else None
+        if current != 0xFFFF:
+            # Same as the app: integer mL plus a fraction in 1/10000 mL.
+            frac = current_dec / 10000 if current_dec != 0xFFFF else 0.0
+            out["oil_current_ml"] = round(current + frac, 1)
+        if self.oil_capacity is not None:
+            out["oil_max_ml"] = capacity
+        if self.oil_speed is not None:
             out["oil_consumption_mlh"] = round(speed + decimal / 10000, 2)
         if "oil_current_ml" in out and "oil_max_ml" in out:
             out["oil_remaining"] = round(100 * out["oil_current_ml"] / out["oil_max_ml"])
@@ -3227,12 +3336,378 @@ class AiDiffuserProtocol(BleProtocol):
         return out
 
 
+# ---------------------------------------------------------------------------
+# Bigben Aromasound (Lilywood / Lily / iAroma)
+# ---------------------------------------------------------------------------
+
+def aromasound_crc8(data: bytes) -> int:
+    """Reflected CRC-8 Dallas/Maxim (poly 0x8C, init 0), as in SendData.CRC8."""
+    crc = 0
+    for byte in data:
+        crc ^= byte
+        for _ in range(8):
+            crc = (crc >> 1) ^ 0x8C if crc & 1 else crc >> 1
+    return crc
+
+
+class AromasoundProtocol(BleProtocol):
+    """Bigben Aromasound app (com.sjty.drone) — Lilywood, Kumo, Fuji, ….
+
+    Decoded from the official Android app (MainDevice and its per-model
+    subclasses, SendData); see PROTOCOL.md. Confirmed on a Lilywood; the
+    other models follow the app's per-model overrides (AromasoundModel).
+
+    The mist command (F7) carries intensity, on/off, timer and mode in one
+    frame, so the protocol keeps the last known values and rebuilds the
+    whole frame when only one of them changes (power included).
+    """
+
+    device_type = DeviceType.AROMASOUND
+    service_uuid = AROMASOUND_SERVICE_UUID
+    write_char_uuid = AROMASOUND_CHAR_WRITE_UUID
+    notify_char_uuid = AROMASOUND_CHAR_NOTIFY_UUID
+    # Physical-button changes are only pushed while connected and HA drops
+    # the link when idle, so poll the mist and light state.
+    periodic_refresh = True
+
+    def __init__(self, model: AromasoundModel | None = None) -> None:
+        # Unknown names (e.g. a renamed unit) get the Lilywood profile, the
+        # only one confirmed on hardware.
+        self.model = model or AROMASOUND_MODELS[0]
+        self.mist_level = 2  # in the model's scale (level_min..level_max)
+        self.mist_on = False
+        self.mist_timer = 0
+        self.mist_intermittent = False
+        # False until a mist reply arrived; the values above are placeholders
+        # till then, and F7 would write them over the unit's real settings.
+        self.mist_seen = False
+
+    @staticmethod
+    def frame(cmd: int, data: bytes | list[int] = b"") -> bytes:
+        """AA <cmd> <8 data bytes> FF <crc8>."""
+        payload = bytes(data)
+        if len(payload) > 8:
+            raise ValueError("Aromasound frames carry at most 8 data bytes")
+        body = bytes([AROMASOUND_FRAME_HEADER, cmd]) + payload.ljust(8, b"\x00") + bytes(
+            [AROMASOUND_FRAME_TRAILER]
+        )
+        return body + bytes([aromasound_crc8(body)])
+
+    # -- mist -------------------------------------------------------------
+
+    def build_mist(
+        self,
+        on: bool | None = None,
+        level: int | None = None,
+        timer: int | None = None,
+        intermittent: bool | None = None,
+    ) -> bytes:
+        """F7 with the given fields changed and the others kept."""
+        if on is not None:
+            self.mist_on = bool(on)
+        if level is not None:
+            self.mist_level = max(self.model.level_min, min(self.model.level_max, int(level)))
+        if timer is not None:
+            if timer not in AROMASOUND_MIST_TIMERS:
+                raise ValueError(f"Unknown Aromasound mist timer {timer}")
+            self.mist_timer = timer
+        if intermittent is not None:
+            self.mist_intermittent = bool(intermittent)
+        # Models without the timer screen always send constant/continuous.
+        has_timer = self.model.has_timer
+        return self.frame(AROMASOUND_CMD_MIST, [
+            self.model.level_to_wire(self.mist_level),
+            1 if self.mist_on else 0,
+            self.mist_timer if has_timer else 0,
+            1 if self.mist_intermittent and has_timer else 0,
+        ])
+
+    def build_power(self, on: bool) -> bytes:
+        return self.build_mist(on=on)
+
+    def build_query(self) -> bytes:
+        return self.frame(AROMASOUND_CMD_MIST_QUERY)
+
+    def build_light_query(self) -> bytes:
+        return self.frame(AROMASOUND_CMD_LIGHT_QUERY)
+
+    # -- light ------------------------------------------------------------
+
+    def build_light_mode(self, color: bool) -> bytes:
+        return self.frame(AROMASOUND_CMD_LIGHT_MODE, [1 if color else 0])
+
+    def build_color_light(self, on: bool) -> bytes:
+        return self.frame(AROMASOUND_CMD_COLOR_LIGHT, [1 if on else 0])
+
+    def build_warm_light(self, on: bool) -> bytes:
+        return self.frame(AROMASOUND_CMD_WARM_LIGHT, [1 if on else 0])
+
+    def build_rgb(self, r: int, g: int, b: int) -> bytes:
+        # Base MainDevice sends G R B; Lilywood/Lampion B R G; Kumo/Fuji R G B.
+        channels = {"r": r & 0xFF, "g": g & 0xFF, "b": b & 0xFF}
+        return self.frame(AROMASOUND_CMD_RGB, [channels[c] for c in self.model.rgb_order])
+
+    def build_color_brightness(self, value: int) -> bytes:
+        top = self.model.color_brightness_max
+        return self.frame(AROMASOUND_CMD_COLOR_BRIGHTNESS, [max(0, min(top, int(value)))])
+
+    def build_warm_brightness(self, value: int) -> bytes:
+        return self.frame(
+            AROMASOUND_CMD_WARM_BRIGHTNESS,
+            [max(AROMASOUND_WARM_BRIGHTNESS_MIN, min(255, int(value)))],
+        )
+
+    # -- clock ------------------------------------------------------------
+
+    def build_time_sync(self, now: datetime | None = None) -> bytes:
+        now = now or datetime.now()
+        return self.frame(AROMASOUND_CMD_TIME, [
+            now.year >> 8, now.year & 0xFF,
+            now.month, now.day, now.hour, now.minute, now.second,
+        ])
+
+    # -- notifications ----------------------------------------------------
+
+    def _mist_updates(self, on: bool, intermittent: bool | None = None) -> dict:
+        self.mist_on = on
+        result: dict = {"power": on, "phase": "spraying" if on else "off"}
+        if intermittent is not None:
+            self.mist_intermittent = intermittent
+            result["mist_intermittent"] = intermittent
+        return result
+
+    def parse_notification(self, data: bytes) -> dict:
+        if len(data) < 2:
+            return {}
+        head, cmd = data[0], data[1]
+        result: dict = {}
+        if head == 0xBB and cmd == AROMASOUND_CMD_LIGHT_QUERY and len(data) >= 9:
+            # [2] colour mode (Kumo/Fuji: 2-4 = effects), [3] on,
+            # [4] B, [5] R, [6] G — same order on every model,
+            # [7] colour brightness, [8] warm brightness.
+            result["light_color_mode"] = data[2] != 0
+            result["rgb_on"] = data[3] != 0
+            result["rgb_color"] = (data[5], data[6], data[4])
+            result["color_brightness"] = data[7]
+            result["warm_brightness"] = data[8]
+        elif (
+            (head == 0xBB and cmd == AROMASOUND_CMD_MIST_QUERY)
+            or (head == 0xDD and cmd == AROMASOUND_CMD_MIST)
+        ) and len(data) >= 6:
+            # [2] intensity, [3] on, [4] timer, [5] intermittent.
+            self.mist_level = self.model.level_from_wire(data[2])
+            self.mist_seen = True
+            result.update(self._mist_updates(data[3] != 0, data[5] != 0))
+            result["level"] = self.mist_level
+            if data[4] in AROMASOUND_MIST_TIMERS:
+                self.mist_timer = data[4]
+                result["mist_timer"] = data[4]
+        elif head == 0xDD and cmd == 0xF5 and len(data) >= 3:
+            # Mist toggled on the unit: 00 off, 01 continuous, 02 intermittent.
+            if data[2] == 0:
+                result.update(self._mist_updates(False))
+            elif data[2] in (1, 2):
+                result.update(self._mist_updates(True, data[2] == 2))
+        elif head == 0xDD and cmd == 0xF6 and len(data) >= 3:
+            if data[2] in AROMASOUND_MIST_TIMERS:
+                self.mist_timer = data[2]
+                result["mist_timer"] = data[2]
+        else:
+            _LOGGER.debug("Aromasound: unhandled notification %s", data.hex())
+        return result
+
+
 def _detect_ai_diffuser(advertisement_data) -> bool:
     """Match an AI-Diffuser device by the 16-bit service UUID it advertises."""
     if advertisement_data is None:
         return False
     uuids = getattr(advertisement_data, "service_uuids", None) or []
     return any(str(u).lower() in AI_DIFFUSER_ADV_SERVICE_UUIDS for u in uuids)
+
+
+# ---------------------------------------------------------------------------
+# AFT Aroma (AF-05S and siblings) — BC/CC framed byte protocol
+# ---------------------------------------------------------------------------
+
+class AftAromaProtocol(BleProtocol):
+    """AFT Aroma app diffusers (e.g. AF-05S), #48.
+
+    Decoded from the decompiled official Android app and confirmed on an
+    AF-05S. Frames are
+
+        <hdr> <cmd> <len> <payload...> <checksum>
+
+    with hdr 0xBC (app->device) / 0xCC (device->app) and checksum = sum of
+    every preceding byte, mod 256. A session must start with a PIN check
+    (default 9999); the app then syncs the clock and reads the device
+    info (0xAA) and the schedule slots (0xBB -> one 0x02 frame per slot).
+
+    The device holds four schedule slots. HA manages one of them (Start/End
+    Time, Work/Pause Duration) and leaves the others alone. The managed slot
+    is chosen once — the first enabled slot after a full read, slot 1 when
+    none is enabled — and then stays fixed (it is persisted in the config
+    entry), so disabling the program never moves HA onto another slot's
+    timings. Work/pause go over the wire in 5-second units in one byte.
+    """
+
+    device_type = DeviceType.AFT_AROMA
+    service_uuid = AFT_SERVICE_UUID
+    write_char_uuid = AFT_CHAR_WRITE_UUID
+    notify_char_uuid = AFT_CHAR_NOTIFY_UUID
+    # The app subscribes on the write characteristic when FFF4 is absent.
+    notify_char_fallback_uuid = AFT_CHAR_WRITE_UUID
+
+    def __init__(self, pin: int | None = None, managed_slot: int | None = None) -> None:
+        self._pin = AFT_DEFAULT_PIN if pin is None else int(pin)
+        self._managed_slot = managed_slot if managed_slot in range(1, AFT_SLOT_COUNT + 1) else None
+        # Slot index -> parsed 0x02 payload, as last read from the device.
+        self._slots: dict[int, dict] = {}
+
+    @property
+    def managed_slot(self) -> int | None:
+        return self._managed_slot
+
+    def choose_managed_slot(self) -> int | None:
+        """Fix the managed slot from a complete read: first enabled, else 1.
+
+        Stays None until all slots have been read. Picking slot 1 blind
+        would switch it on next to a slot the unit is already running.
+        """
+        if self._managed_slot is None and len(self._slots) >= AFT_SLOT_COUNT:
+            enabled = sorted(i for i, sl in self._slots.items() if sl["enabled"])
+            self._managed_slot = enabled[0] if enabled else 1
+        return self._managed_slot
+
+    @staticmethod
+    def _frame(cmd: int, payload: bytes) -> bytes:
+        body = bytes([AFT_HEADER_WRITE, cmd, len(payload) & 0xFF]) + payload
+        return body + bytes([sum(body) & 0xFF])
+
+    # -- handshake / reads ------------------------------------------------
+
+    def build_check_pin(self) -> bytes:
+        pin = self._pin & 0xFFFFFF
+        return self._frame(
+            AFT_CMD_CHECK_PIN,
+            bytes([(pin >> 16) & 0xFF, (pin >> 8) & 0xFF, pin & 0xFF]),
+        )
+
+    def build_time_sync(self, now: datetime | None = None) -> bytes:
+        if now is None:
+            now = datetime.now()
+        return self._frame(AFT_CMD_TIME, bytes([
+            (now.year >> 8) & 0xFF, now.year & 0xFF,
+            now.month, now.day, now.hour, now.minute, now.second,
+            now.isoweekday(),  # 1=Mon .. 7=Sun, as the app sends it
+        ]))
+
+    def build_query(self) -> bytes:
+        return self._frame(AFT_CMD_DEVICE_INFO, bytes([0x01]))
+
+    def build_schedule_query(self) -> bytes:
+        return self._frame(AFT_CMD_WORK_MODE_INFO, bytes([0x01]))
+
+    # -- controls ---------------------------------------------------------
+
+    def build_power(self, on: bool) -> bytes:
+        return self._frame(AFT_CMD_POWER, bytes([0x01 if on else 0x00]))
+
+    def build_fan(self, on: bool) -> bytes:
+        return self._frame(AFT_CMD_FAN, bytes([0x01 if on else 0x00]))
+
+    def build_test_spray(self) -> bytes:
+        return self._frame(AFT_CMD_TEST_SPRAY, bytes([0x01]))
+
+    def build_reset_oil(self) -> bytes:
+        return self._frame(AFT_CMD_RESET_OIL, bytes([0x01]))
+
+    def supports_fan(self) -> bool:
+        return True
+
+    def build_schedule(self, slot: ScheduleSlot, weekday_mask: int = 0x7F) -> bytes:
+        """Write the managed slot. Mask bit0=Mon .. bit6=Sun (same as the app).
+
+        The manual says a slot may not start at 00:00 (the machine then
+        never runs), so a 00:00 start is nudged to 00:01.
+        """
+        s_h, s_m = slot.start_hour, slot.start_minute
+        if s_h == 0 and s_m == 0:
+            s_m = 1
+        if self.choose_managed_slot() is None:
+            raise ValueError("AFT Aroma: schedule slots not read yet")
+        step = AFT_DURATION_STEP
+        work = max(1, min(255, round(int(slot.work_seconds) / step)))
+        pause = max(1, min(255, round(int(slot.pause_seconds) / step)))
+        return self._frame(AFT_CMD_WORK_MODE, bytes([
+            self.choose_managed_slot(),
+            s_h & 0xFF, s_m & 0xFF,
+            slot.end_hour & 0xFF, slot.end_minute & 0xFF,
+            work, pause,
+            weekday_mask & 0x7F,
+            0x01 if slot.enabled else 0x00,
+        ]))
+
+    # -- parsing ----------------------------------------------------------
+
+    def parse_notification(self, data: bytes) -> dict:
+        result: dict = {}
+        if len(data) < 5 or data[0] != AFT_HEADER_NOTIFY:
+            return result
+        if data[-1] != (sum(data[:-1]) & 0xFF):
+            _LOGGER.debug("AFT Aroma: bad checksum on %s", data.hex())
+            return result
+        cmd = data[1]
+
+        if cmd == AFT_CMD_CHECK_PIN:
+            ok = data[3] == 0x01
+            result["password_required"] = not ok
+            if not ok:
+                _LOGGER.warning(
+                    "AFT Aroma: device rejected the PIN — commands will be ignored. "
+                    "Re-add the device with the PIN set in the AFT Aroma app."
+                )
+        elif cmd == AFT_CMD_DEVICE_INFO and len(data) > 17:
+            power = data[5] == 0x01
+            result["oil_remaining"] = max(0, min(100, data[3]))
+            result["power"] = power
+            result["fan"] = data[6] == 0x01
+            window_active = any(data[9:13])
+            if not power:
+                result["phase"] = "off"
+            elif data[4] == 0x01:
+                result["phase"] = "spraying"
+            elif window_active:
+                result["phase"] = "paused"
+            else:
+                result["phase"] = "idle"
+        elif cmd == AFT_CMD_RESET_OIL and len(data) >= 5:
+            # Reply carries the new level (100 after a refill reset).
+            result["oil_remaining"] = max(0, min(100, data[3]))
+        elif cmd == AFT_CMD_WORK_MODE and len(data) >= 13:
+            self._slots[data[3]] = {
+                "start": (data[4], data[5]), "end": (data[6], data[7]),
+                "work": data[8], "pause": data[9],
+                "mask": data[10] & 0x7F, "enabled": data[11] == 0x01,
+            }
+            # Slots arrive one frame at a time; choose only once all four
+            # have been seen, so "first enabled" looks at the whole table.
+            if self._managed_slot is None:
+                if len(self._slots) < AFT_SLOT_COUNT:
+                    return result
+                result["aft_managed_slot"] = self.choose_managed_slot()
+            sl = self._slots.get(self._managed_slot)
+            if sl is None:
+                return result
+            result["start_hour"], result["start_minute"] = sl["start"]
+            result["end_hour"], result["end_minute"] = sl["end"]
+            if sl["work"]:
+                result["work_seconds"] = sl["work"] * AFT_DURATION_STEP
+            if sl["pause"]:
+                result["pause_seconds"] = sl["pause"] * AFT_DURATION_STEP
+            result["weekday_mask"] = sl["mask"]
+            result["schedule_enabled"] = sl["enabled"]
+            result["schedule_slot"] = self._managed_slot
+        return result
 
 
 # ---------------------------------------------------------------------------
@@ -3243,6 +3718,9 @@ def get_protocol(
     device_type: DeviceType,
     mac: str = "",
     pid: int | None = None,
+    name: str | None = None,
+    aft_pin: int | None = None,
+    aft_slot: int | None = None,
 ) -> BleProtocol:
     """Get the appropriate protocol handler for a device type.
 
@@ -3268,6 +3746,10 @@ def get_protocol(
         return ScentTechProtocol()
     elif device_type == DeviceType.AI_DIFFUSER:
         return AiDiffuserProtocol(mac=mac)
+    elif device_type == DeviceType.AROMASOUND:
+        return AromasoundProtocol(aromasound_model(name))
+    elif device_type == DeviceType.AFT_AROMA:
+        return AftAromaProtocol(pin=aft_pin, managed_slot=aft_slot)
     raise ValueError(f"Unknown device type: {device_type}")
 
 
@@ -3361,6 +3843,9 @@ def detect_device_type(
     if sm_type is not None:
         return sm_type
 
+    if _detect_aft_aroma(advertisement_data):
+        return DeviceType.AFT_AROMA
+
     if _detect_aromely(advertisement_data):
         return DeviceType.AROMELY_ARO_MAX
 
@@ -3373,12 +3858,26 @@ def detect_device_type(
 
     if not ble_name:
         return None
+    if aromasound_model(ble_name) is not None:
+        return DeviceType.AROMASOUND
     lowered = ble_name.lower()
     for dtype, patterns in BLE_NAME_PATTERNS.items():
         for pattern in patterns:
             if lowered.startswith(pattern.lower()):
                 return dtype
     return None
+
+
+def _detect_aft_aroma(advertisement_data) -> bool:
+    """Match an AFT Aroma unit by its advertised 0xB717..0xBA17 service.
+
+    The local name is user-renamable (6 bytes), so the service UUID is the
+    only reliable key — exactly what the official app filters on.
+    """
+    if advertisement_data is None:
+        return False
+    uuids = getattr(advertisement_data, "service_uuids", None) or []
+    return any(str(u).lower() in AFT_ADV_SERVICE_UUIDS for u in uuids)
 
 
 def _detect_aromely(advertisement_data) -> bool:
@@ -3433,4 +3932,8 @@ def classify_gatt(characteristics: dict[str, set[str]]) -> DeviceType | None:
         return DeviceType.SCENT_MARKETING_GW
     if has(SCENTIMENT_CHAR_NOTIFY_UUID, {"notify"}) and has(SCENTIMENT_CHAR_WRITE_UUID, _WRITABLE):
         return DeviceType.SCENTIMENT
+    # AFT Aroma (FFF3 write / FFF4 notify) is left out on purpose: that is
+    # the stock TI SimpleBLEPeripheral layout many unrelated modules ship,
+    # and a match would send them PIN frames. Real units are recognised by
+    # their B717..BA17 advertisement.
     return None

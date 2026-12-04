@@ -21,7 +21,10 @@ from homeassistant.exceptions import HomeAssistantError
 import homeassistant.helpers.device_registry as dr
 
 from .const import (
+    DOMAIN,
     DeviceType,
+    BLE_CONNECT_WARNING_REPEAT_SECONDS,
+    AL_COUNTDOWN_TICK_SECONDS,
     AL_DURATION_LIMITS,
     AL_DURATION_LIMITS_DEFAULT,
     BLE_CONNECT_MAX_ATTEMPTS,
@@ -52,6 +55,8 @@ from .protocol_ble import (
     AromelyAroMaxProtocol,
     ScentTechProtocol,
     AiDiffuserProtocol,
+    AromasoundProtocol,
+    AftAromaProtocol,
     get_protocol,
     detect_device_type,
 )
@@ -87,6 +92,30 @@ class _NoConnectableScanner(BleakError):
     """No connectable adapter or proxy has registered yet (HA startup)."""
 
 
+def advance_cycle(
+    phase: str, remaining: int, work: int | None, pause: int | None, elapsed: float,
+) -> tuple[str, int]:
+    """Carry a spray/pause cycle forward by `elapsed` seconds.
+
+    `phase` ("spraying" or "paused") had `remaining` seconds left when it
+    was reported. With both durations known the cycle keeps alternating;
+    without them the countdown runs out and stays at zero in its phase,
+    since the length of what follows is unknown.
+    """
+    if elapsed < remaining:
+        return phase, int(remaining - elapsed)
+    if not work or not pause or work <= 0 or pause <= 0:
+        return phase, 0
+    lengths = {"spraying": work, "paused": pause}
+    other = {"spraying": "paused", "paused": "spraying"}
+    over = (elapsed - remaining) % (work + pause)
+    phase = other[phase]
+    if over >= lengths[phase]:
+        over -= lengths[phase]
+        phase = other[phase]
+    return phase, int(lengths[phase] - over)
+
+
 class ScentDiffuserDevice:
     """Manages a single scent diffuser via BLE and/or cloud."""
 
@@ -101,6 +130,8 @@ class ScentDiffuserDevice:
         sm_metadata: dict | None = None,
         gw_password: str | None = None,
         entry_id: str | None = None,
+        aft_pin: int | None = None,
+        aft_slot: int | None = None,
     ) -> None:
         # HomeAssistant reference, used to fetch a cached BLEDevice via
         # the core bluetooth integration before opening a connection.
@@ -165,7 +196,13 @@ class ScentDiffuserDevice:
         # devices with PID 98 use the Tuya-DP hex parser.
         mac = (ble_address or "").replace(":", "")
         pid = self._sm_metadata.get("pid") if self._sm_metadata else None
-        self._protocol: BleProtocol = get_protocol(self._device_type, mac=mac, pid=pid)
+        self._protocol: BleProtocol = get_protocol(
+            self._device_type, mac=mac, pid=pid, name=ble_name,
+            aft_pin=aft_pin, aft_slot=aft_slot,
+        )
+        # AFT Aroma: called with the managed schedule slot once it is first
+        # chosen, so __init__ can persist it in the config entry.
+        self.on_aft_slot_chosen: callable | None = None
 
         # Cloud
         self._cloud: AromaLinkCloudClient | None = cloud_client
@@ -182,6 +219,19 @@ class ScentDiffuserDevice:
         # state. Lets a user tell a fresh reading from a stale one
         # without the entity flapping to unavailable (#32).
         self._ble_last_update: datetime | None = None
+        # Device reports can arrive while a command awaits its acknowledgement.
+        # Revisions keep command-side optimistic state from overwriting newer
+        # power/phase evidence from that notification.
+        self._power_revision = 0
+        self._phase_revision = 0
+        # Aroma-Link: the phase and its remaining time as last reported by
+        # the unit, with the monotonic time of that report. The cycle is
+        # carried forward from here between reads (see _cycle_apply).
+        self._cycle_anchor: tuple[str, int, float] | None = None
+        self._cycle_timer = None
+        # The two revisions as they stood when the last command was written,
+        # i.e. after the connect and its handshake reads.
+        self._sent_revisions = (0, 0)
         # Whether a BLE state read has completed since setup, and when
         # the last advertisement-triggered retry of it was started.
         # Set by the first notification that carries state, not by sending
@@ -216,6 +266,25 @@ class ScentDiffuserDevice:
         self._timer_write_lock = asyncio.Lock()
         # AI-Diffuser: whether the last connect sent the full read-back.
         self._ai_read_sent = False
+        # AI-Diffuser oil tracking (see _ai_oil_guard): the level HA has
+        # followed, the last level written with 00 19 (what the unit
+        # returns to after a power cycle) and a write awaiting its echo.
+        self._ai_oil_tracked: float | None = None
+        self._ai_oil_saved: float | None = None
+        self._ai_oil_expected: float | None = None
+        self._ai_oil_expected_until = 0.0
+        # A level entered while the unit was out of reach, written on the
+        # next oil report (kept across HA restarts).
+        self._ai_oil_pending: float | None = None
+        self._ai_oil_rate_warned: float | None = None
+        # The unit's own count at the last report, to follow its drops.
+        self._ai_oil_unit_last: float | None = None
+        self._ai_oil_store = None
+        # Connect failures: the first of an outage is a warning, the
+        # retries until it reconnects are debug.
+        self._ble_unreachable = False
+        self._ble_last_error: str | None = None
+        self._ble_last_warned: tuple[str, float] | None = None
         self._timers_received = asyncio.Event()
         self._timer_write_acked = asyncio.Event()
 
@@ -296,8 +365,12 @@ class ScentDiffuserDevice:
             DeviceType.AROMELY_ARO_MAX: "Aromely Aro Max",
             DeviceType.SCENT_TECH: "Scent Tech / ScentLab",
             DeviceType.AI_DIFFUSER: "AI-Diffuser",
+            DeviceType.AROMASOUND: "Aromasound Lilywood",
+            DeviceType.AFT_AROMA: "AFT Aroma",
         }
         base = mapping.get(self._device_type, self._device_type.value)
+        if isinstance(self._protocol, AromasoundProtocol):
+            return f"Aromasound {self._protocol.model.name}"
         if self._device_type == DeviceType.AROMA_LINK and self._state.model_code:
             base = f"{base} {self._state.model_code}"
         # Append the PID when known — different OEMs share the same family
@@ -418,6 +491,12 @@ class ScentDiffuserDevice:
         return None
 
     @property
+    def aromasound_model(self):
+        """The AromasoundModel profile (None on other families)."""
+        proto = self._protocol
+        return proto.model if isinstance(proto, AromasoundProtocol) else None
+
+    @property
     def ai_diffuser_schedule(self) -> dict | None:
         """Parsed AI-Diffuser tables, day masks and mode (diagnostics)."""
         proto = self._protocol
@@ -505,6 +584,12 @@ class ScentDiffuserDevice:
 
     def _notify_state_changed(self) -> None:
         for cb in list(self._state_callbacks):
+            # An entity disabled in the UI keeps its listener until the
+            # entry reloads; HA logs an integration bug if it writes its
+            # state in that time (#69).
+            registry_entry = getattr(getattr(cb, "__self__", None), "registry_entry", None)
+            if registry_entry is not None and registry_entry.disabled_by:
+                continue
             try:
                 cb()
             except Exception:
@@ -608,10 +693,22 @@ class ScentDiffuserDevice:
                     self._ble_notify_subscribed = True
                 except Exception as err:
                     self._ble_notify_subscribed = False
-                    _LOGGER.warning(
-                        "BLE start_notify failed on %s (%s): %s",
-                        self._ble_name, self._protocol.notify_char_uuid, err,
-                    )
+                    # AFT Aroma notifies on the write characteristic when
+                    # the dedicated one is absent (as its app does).
+                    fallback = getattr(self._protocol, "notify_char_fallback_uuid", None)
+                    if fallback:
+                        try:
+                            await self._ble_client.start_notify(
+                                fallback, self._on_ble_notification
+                            )
+                            self._ble_notify_subscribed = True
+                        except Exception as err2:
+                            err = err2
+                    if not self._ble_notify_subscribed:
+                        _LOGGER.warning(
+                            "BLE start_notify failed on %s (%s): %s",
+                            self._ble_name, self._protocol.notify_char_uuid, err,
+                        )
 
                 # Scent Marketing AK family — PIN 8888 login must precede
                 # every other write, otherwise the device drops them
@@ -747,6 +844,29 @@ class ScentDiffuserDevice:
                         self._ble_last_failure_ts = loop.time()
                         return False
 
+                # AFT Aroma — every session must open with the PIN check,
+                # otherwise the firmware ignores commands. Mirror the app:
+                # PIN, clock sync, then read device info + schedule slots.
+                if isinstance(self._protocol, AftAromaProtocol):
+                    try:
+                        await self._ble_send(self._protocol.build_check_pin())
+                        await asyncio.sleep(0.6)
+                        await self._ble_send(self._protocol.build_time_sync())
+                        await asyncio.sleep(0.3)
+                        self._ble_has_synced_time = True
+                        await self._ble_send(self._protocol.build_query())
+                        await asyncio.sleep(0.3)
+                        await self._ble_send(self._protocol.build_schedule_query())
+                        await asyncio.sleep(0.3)
+                    except (BleakError, asyncio.TimeoutError, OSError) as err:
+                        _LOGGER.warning(
+                            "AFT Aroma handshake failed on %s: %s",
+                            self._ble_name, err,
+                        )
+                        await self._teardown_ble_client()
+                        self._ble_last_failure_ts = loop.time()
+                        return False
+
                 # Scent Tech / ScentLab — both apps open every session with
                 # a password-status query, the password when one is set,
                 # then an enquiry and a capability query. The device
@@ -776,6 +896,11 @@ class ScentDiffuserDevice:
                         _LOGGER.info("BLE connected: %s", self._ble_name)
                     self._ble_has_synced_time = True
 
+                if self._ble_unreachable:
+                    _LOGGER.info("BLE connection to %s restored", self._ble_name)
+                    self._ble_unreachable = False
+                self._ble_last_error = None
+
                 # GW family password handshake. We send unconditionally —
                 # the firmware ignores a password write on unprotected
                 # devices, and there's no reliable pre-connect way to tell
@@ -799,9 +924,26 @@ class ScentDiffuserDevice:
                     and self._hass is not None
                     and self._hass.state is not CoreState.running
                 )
-                (_LOGGER.debug if quiet else _LOGGER.warning)(
-                    "BLE connect failed for %s: %s", self._ble_name, err
+                self._ble_last_error = str(err) or type(err).__name__
+                # One warning per outage, but again when the reason changes
+                # or an hour has passed, so a different fault or a
+                # days-long outage still shows at the default log level.
+                warned = self._ble_last_warned
+                repeat = (
+                    self._ble_unreachable
+                    and warned is not None
+                    and warned[0] == self._ble_last_error
+                    and loop.time() - warned[1] < BLE_CONNECT_WARNING_REPEAT_SECONDS
                 )
+                if quiet or repeat:
+                    _LOGGER.debug("BLE connect failed for %s: %s", self._ble_name, err)
+                else:
+                    _LOGGER.warning(
+                        "BLE connect failed for %s: %s (repeats of this are logged "
+                        "at debug level until it reconnects)", self._ble_name, err,
+                    )
+                    self._ble_unreachable = True
+                    self._ble_last_warned = (self._ble_last_error, loop.time())
                 await self._teardown_ble_client()
                 self._ble_last_failure_ts = loop.time()
                 return False
@@ -1003,6 +1145,9 @@ class ScentDiffuserDevice:
         if not await self._ble_connect():
             return False
         nack_mark = self._ble_nack_seq
+        # Reports that came in while connecting describe the state before
+        # this command; only what arrives from here on can contradict it.
+        self._sent_revisions = (self._power_revision, self._phase_revision)
         try:
             success = await self._ble_send(data)
         except (BleakError, asyncio.TimeoutError, OSError) as err:
@@ -1058,6 +1203,11 @@ class ScentDiffuserDevice:
                 end = start
         if not updates:
             return
+        if isinstance(self._protocol, AiDiffuserProtocol):
+            if "oil_consumption_mlh" in updates:
+                self._ai_oil_rate_check(updates["oil_consumption_mlh"])
+            if "oil_current_ml" in updates:
+                self._ai_oil_guard(updates)
         if "nack" in updates:
             self._ble_nack_seq += 1
             self._ble_nacks[updates["nack"]] = self._ble_nack_seq
@@ -1065,6 +1215,7 @@ class ScentDiffuserDevice:
         changed = False
         if "power" in updates:
             self._state.power = updates["power"]
+            self._power_revision += 1
             changed = True
         if "fan" in updates:
             self._state.fan = updates["fan"]
@@ -1072,6 +1223,7 @@ class ScentDiffuserDevice:
         # Aroma-Link 53 09 status 0 reads "idle" even while the unit is off.
         if "phase" in updates and not (updates["phase"] == "idle" and self._state.power is False):
             self._state.phase = updates["phase"]
+            self._phase_revision += 1
             changed = True
         if "work_seconds" in updates:
             self._state.work_seconds = updates["work_seconds"]
@@ -1186,6 +1338,14 @@ class ScentDiffuserDevice:
         if "device_code" in updates:
             self._state.device_code = updates["device_code"]
             changed = True
+        # Aromasound mist / light fields
+        for _field in (
+            "mist_timer", "mist_intermittent", "light_color_mode",
+            "color_brightness", "warm_brightness",
+        ):
+            if _field in updates:
+                setattr(self._state, _field, updates[_field])
+                changed = True
         if "week_slots" in updates:
             self._state.week_slots = updates["week_slots"]
             day = updates["week_slots"][datetime.now().weekday()]
@@ -1203,6 +1363,8 @@ class ScentDiffuserDevice:
                 self._schedule_durations_read = True
             changed = True
         # Scent Tech timer table / write acknowledgement
+        if "aft_managed_slot" in updates and self.on_aft_slot_chosen is not None:
+            self.on_aft_slot_chosen(updates["aft_managed_slot"])
         if "timer_slots" in updates:
             self._state.timer_slots = updates["timer_slots"]
             self._timers_received.set()
@@ -1221,8 +1383,88 @@ class ScentDiffuserDevice:
         if changed:
             self._ble_state_read = True
             self._ble_last_update = datetime.now().astimezone()
+            if "work_remaining" in updates or "pause_remaining" in updates or "phase" in updates:
+                self._cycle_set_anchor()
 
             self._notify_state_changed()
+
+    # ---- Aroma-Link: local countdown between reads -----------------------
+
+    def _cycle_set_anchor(self) -> None:
+        """Take the unit's report as the new start of the local countdown."""
+        self._cycle_anchor = None
+        state = self._state
+        if (
+            self._ble_address
+            and isinstance(self._protocol, AromaLinkBleProtocol)
+            and state.power is True
+            and state.phase in ("spraying", "paused")
+        ):
+            remaining = (
+                state.work_remaining if state.phase == "spraying" else state.pause_remaining
+            )
+            if remaining is not None:
+                self._cycle_anchor = (state.phase, int(remaining), time.monotonic())
+        self._cycle_schedule()
+
+    def _cycle_apply(self) -> float | None:
+        """Move phase and countdown to now; return the seconds to the next step.
+
+        None ends the local countdown: the unit is off, the last report is
+        too old to extrapolate from, or the schedule window is over. The
+        values then stay as they are until the unit reports again.
+        """
+        anchor = self._cycle_anchor
+        state = self._state
+        if anchor is None or state.power is not True:
+            return None
+        if state.phase not in ("spraying", "paused"):
+            return None
+        phase, remaining, stamp = anchor
+        elapsed = time.monotonic() - stamp
+        # Two missed reads: the unit may have been switched off or changed
+        # in the app, and the clocks drift apart.
+        if elapsed > 2 * self.refresh_interval + 60:
+            return None
+        if self._schedule_window_read and not self._within_window(datetime.now()):
+            return None
+        durations = self._schedule_durations_read
+        work = state.work_seconds if durations else None
+        pause = state.pause_seconds if durations else None
+        now_phase, now_remaining = advance_cycle(phase, remaining, work, pause, elapsed)
+        changed = state.phase != now_phase
+        state.phase = now_phase
+        if now_phase == "spraying":
+            changed |= state.work_remaining != now_remaining
+            state.work_remaining = now_remaining
+        else:
+            changed |= state.pause_remaining != now_remaining
+            state.pause_remaining = now_remaining
+        if changed:
+            self._notify_state_changed()
+        if now_remaining <= 0 and not (work and pause):
+            return None
+        # Wake at the phase change, else at the regular tick.
+        return max(1.0, min(float(AL_COUNTDOWN_TICK_SECONDS), now_remaining + 0.5))
+
+    def _within_window(self, now: datetime) -> bool:
+        state = self._state
+        start = state.start_hour * 60 + state.start_minute
+        end = state.end_hour * 60 + state.end_minute
+        minute = now.hour * 60 + now.minute
+        if start <= end:
+            return start <= minute <= end
+        return minute >= start or minute <= end
+
+    def _cycle_schedule(self) -> None:
+        if self._cycle_timer is not None:
+            self._cycle_timer.cancel()
+            self._cycle_timer = None
+        if self._cycle_anchor is None or self._hass is None:
+            return
+        delay = self._cycle_apply()
+        if delay is not None:
+            self._cycle_timer = self._hass.loop.call_later(delay, self._cycle_schedule)
 
     def _update_device_entry(self) -> None:
         """Write model and firmware to the device registry entry."""
@@ -1297,11 +1539,26 @@ class ScentDiffuserDevice:
         """Turn device on or off."""
         # Try BLE
         if self._ble_address:
+            if isinstance(self._protocol, AromasoundProtocol):
+                # Power is part of the F7 mist frame: read the other fields
+                # first so switching on doesn't reset intensity and timer.
+                if not await self._aromasound_read_mist():
+                    _LOGGER.warning(
+                        "%s didn't report its mist settings; switching %s with "
+                        "default intensity and no timer",
+                        self._ble_name, "on" if on else "off",
+                    )
+            self._sent_revisions = (self._power_revision, self._phase_revision)
             cmd = self._protocol.build_power(on)
             if await self._ble_execute(cmd):
-                self._state.power = on
-                # A phase the unit already reported wins over an assumed idle.
-                if not on or self._state.phase in ("off", "unknown"):
+                power_revision, phase_revision = self._sent_revisions
+                if self._power_revision == power_revision:
+                    self._state.power = on
+                # A report received after the write wins over this guess,
+                # and so does a phase the unit had already reported.
+                if self._phase_revision == phase_revision and (
+                    not on or self._state.phase in ("off", "unknown")
+                ):
                     self._state.phase = "idle" if on else "off"
                 self._notify_state_changed()
                 return True
@@ -1318,6 +1575,25 @@ class ScentDiffuserDevice:
 
         return False
 
+    async def test_spray(self) -> bool:
+        """One native test spray (AFT Aroma command 0x05)."""
+        if not self._ble_address or not isinstance(self._protocol, AftAromaProtocol):
+            return False
+        return await self._ble_execute(self._protocol.build_test_spray())
+
+    async def reset_oil(self) -> bool:
+        """Tell an AFT Aroma unit the bottle was refilled (oil level -> 100 %).
+
+        The level is a countdown the device keeps, not a measurement: it
+        stays where it was after a refill until this is sent.
+        """
+        if not self._ble_address or not isinstance(self._protocol, AftAromaProtocol):
+            return False
+        if await self._ble_execute(self._protocol.build_reset_oil()):
+            await self.refresh_state()
+            return True
+        return False
+
     async def momentary_diffuse(self) -> bool:
         """Run the diffuser, optionally switching it off after a delay.
 
@@ -1329,6 +1605,11 @@ class ScentDiffuserDevice:
         A Momentary Duration of 0 disables the delayed power-off, leaving
         the diffuser powered on so its onboard schedule can continue.
         """
+        # AFT Aroma has a native one-shot spray (0x05); power and spraying
+        # are separate states there, so power on/off may not spray at all.
+        if isinstance(self._protocol, AftAromaProtocol):
+            return await self.test_spray()
+
         if self._momentary_task and not self._momentary_task.done():
             self._momentary_task.cancel()
         self._momentary_task = None
@@ -1359,7 +1640,7 @@ class ScentDiffuserDevice:
         if not self._ble_address:
             return False
         proto = self._protocol
-        if isinstance(proto, (AromaLinkBleProtocol, ScentMarketingAkProtocol, AromelyAroMaxProtocol)):
+        if isinstance(proto, (AromaLinkBleProtocol, ScentMarketingAkProtocol, AromelyAroMaxProtocol, AftAromaProtocol)):
             cmd = proto.build_fan(on)
             if await self._ble_execute(cmd):
                 self._state.fan = on
@@ -1548,6 +1829,133 @@ class ScentDiffuserDevice:
             self._notify_state_changed()
             return True
         return False
+
+    async def _aromasound_send(self, frames: list[bytes]) -> bool:
+        """Send several Aromasound frames on one link, then let replies land.
+
+        `_ble_execute` waits a second after every write; the light needs up
+        to four frames per change, so they go out back to back here.
+        """
+        if not await self._ble_connect():
+            raise HomeAssistantError(
+                f"Could not reach {self._ble_name} over Bluetooth" + self._last_seen_hint()
+            )
+        try:
+            for frame in frames:
+                if not await self._ble_send(frame):
+                    return False
+                await asyncio.sleep(0.15)
+        except (BleakError, asyncio.TimeoutError, OSError) as err:
+            _LOGGER.warning("BLE write failed on %s: %s", self._ble_name, err)
+            self._ble_last_failure_ts = asyncio.get_event_loop().time()
+            async with self._ble_lock:
+                await self._teardown_ble_client(reason="write-failure")
+            return False
+        await asyncio.sleep(0.5)
+        return True
+
+    async def _aromasound_read_mist(self) -> bool:
+        """Read the mist settings right before an F7 write.
+
+        F7 carries intensity, on/off, timer and mode together. The link is
+        closed when idle, so the cached values can be placeholders (nothing
+        read yet) or older than a change made on the unit or in the app;
+        writing them back would undo that change. Returns whether a mist
+        reply has been seen.
+        """
+        proto = self._protocol
+        if not await self._ble_connect():
+            return proto.mist_seen
+        try:
+            await self._ble_send(proto.build_query())
+        except (BleakError, asyncio.TimeoutError, OSError) as err:
+            _LOGGER.debug("Mist read failed on %s: %s", self._ble_name, err)
+            return proto.mist_seen
+        await asyncio.sleep(0.5)
+        return proto.mist_seen
+
+    async def set_mist(
+        self,
+        *,
+        level: int | None = None,
+        timer: int | None = None,
+        intermittent: bool | None = None,
+    ) -> bool:
+        """Change Aromasound mist intensity, shut-off timer or mode.
+
+        F7 carries every mist field, so the others keep their last known
+        values (on/off included); the state query after it reads back what
+        the unit applied.
+        """
+        proto = self._protocol
+        if not isinstance(proto, AromasoundProtocol) or not self._ble_address:
+            return False
+        if not await self._aromasound_read_mist():
+            raise HomeAssistantError(
+                f"{self._ble_name} hasn't reported its mist settings yet, so a "
+                "change could switch the mist off or reset its intensity. Try "
+                "again once it is in range" + self._last_seen_hint()
+            )
+        frame = proto.build_mist(level=level, timer=timer, intermittent=intermittent)
+        if not await self._aromasound_send([frame, proto.build_query()]):
+            return False
+        if level is not None:
+            self._state.level = proto.mist_level
+        if timer is not None:
+            self._state.mist_timer = proto.mist_timer
+        if intermittent is not None:
+            self._state.mist_intermittent = proto.mist_intermittent
+        self._notify_state_changed()
+        return True
+
+    async def set_aromasound_light(
+        self,
+        on: bool,
+        *,
+        color_mode: bool | None = None,
+        rgb: tuple[int, int, int] | None = None,
+        brightness: int | None = None,
+    ) -> bool:
+        """Drive the Aromasound lamp (colour or warm white).
+
+        `brightness` is 0-255 (HA scale): F5 takes 0-100 (Kumo 0-80) in
+        colour mode, F6 takes 20-255 in warm-white mode. Off switches both lamps off,
+        since which one is lit is only known after a read.
+        """
+        proto = self._protocol
+        if not isinstance(proto, AromasoundProtocol) or not self._ble_address:
+            return False
+        state = self._state
+        if not on:
+            frames = [proto.build_color_light(False), proto.build_warm_light(False)]
+        else:
+            if color_mode is None:
+                color_mode = state.light_color_mode if state.light_color_mode is not None else True
+            frames = []
+            if color_mode != state.light_color_mode:
+                frames.append(proto.build_light_mode(color_mode))
+            if color_mode:
+                if rgb is not None:
+                    frames.append(proto.build_rgb(*rgb))
+                if brightness is not None:
+                    top = proto.model.color_brightness_max
+                    frames.append(proto.build_color_brightness(max(1, round(brightness * top / 255))))
+                frames.append(proto.build_color_light(True))
+            else:
+                if brightness is not None:
+                    frames.append(proto.build_warm_brightness(brightness))
+                frames.append(proto.build_warm_light(True))
+        frames.append(proto.build_light_query())
+        if not await self._aromasound_send(frames):
+            return False
+        # Optimistic until the BB F0 read-back lands.
+        state.rgb_on = on
+        if on:
+            state.light_color_mode = color_mode
+            if rgb is not None:
+                state.rgb_color = tuple(rgb)
+        self._notify_state_changed()
+        return True
 
     async def set_schedule_mode(self, custom: bool) -> bool:
         """Explicitly select the AK V3 schedule mode (Custom vs Level).
@@ -1776,6 +2184,26 @@ class ScentDiffuserDevice:
                     enabled=enabled, work_seconds=work, pause_seconds=pause,
                 )
                 cmd = self._protocol.build_schedule(slot, weekday_mask=weekday_mask)
+            elif isinstance(self._protocol, AftAromaProtocol):
+                # The slot HA manages is only fixed (and saved in the config
+                # entry) from a complete read of all four slots. If that
+                # hasn't happened, the connect reads them; without it the
+                # edit is refused rather than aimed at slot 1 blind.
+                if self._protocol.managed_slot is None:
+                    if await self._ble_connect():
+                        await self._ble_send(self._protocol.build_schedule_query())
+                        await asyncio.sleep(0.6)
+                    if self._protocol.managed_slot is None:
+                        raise HomeAssistantError(
+                            f"{self._ble_name}: the schedule slots haven't been read "
+                            "yet, so the edit wasn't written. Try again once the "
+                            "unit is in range" + self._last_seen_hint()
+                        )
+                slot = ScheduleSlot(
+                    start_hour=s_h, start_minute=s_m, end_hour=e_h, end_minute=e_m,
+                    enabled=enabled, work_seconds=work, pause_seconds=pause,
+                )
+                cmd = self._protocol.build_schedule(slot, weekday_mask=weekday_mask)
 
             elif isinstance(self._protocol, AiDiffuserProtocol):
                 # The set_schedule service: every field of the slot is given
@@ -1877,6 +2305,241 @@ class ScentDiffuserDevice:
                 async with self._ble_lock:
                     await self._teardown_ble_client(reason="write-failure")
                 return False
+
+    # ---- AI-Diffuser oil level -------------------------------------------
+
+    _AI_OIL_JUMP_ML = 0.5
+    _AI_OIL_EMPTY_ML = 1.0
+    # Well above any real diffuser; 3960 mL/h is 3.96 typed without the
+    # decimal point in the app's Oil Set, which empties the count in hours.
+    _AI_OIL_RATE_MAX_MLH = 50.0
+
+    def _ai_oil_rate_check(self, rate: float) -> None:
+        """Flag a consumption rate the unit can't really have, once per value."""
+        notification_id = f"{DOMAIN}_oil_rate_{self.unique_id}"
+        if rate <= self._AI_OIL_RATE_MAX_MLH:
+            if self._ai_oil_rate_warned is not None and self._hass is not None:
+                try:
+                    from homeassistant.components import persistent_notification
+                    persistent_notification.async_dismiss(self._hass, notification_id)
+                except Exception as err:
+                    _LOGGER.debug("Oil rate notification dismiss failed: %s", err)
+            self._ai_oil_rate_warned = None
+            return
+        if self._ai_oil_rate_warned == rate:
+            return
+        self._ai_oil_rate_warned = rate
+        msg = (
+            f"{self._ble_name} reports an oil consumption of {rate:g} mL/h, so it "
+            f"counts the oil down far too fast. It was probably entered without "
+            f"the decimal point in the app's Oil Set; set the real rate with the "
+            f"Oil Consumption number (e.g. 3.96)."
+        )
+        _LOGGER.warning(msg)
+        if self._hass is not None:
+            try:
+                from homeassistant.components import persistent_notification
+                persistent_notification.async_create(
+                    self._hass, msg, title="Scent Assistant",
+                    notification_id=notification_id,
+                )
+            except Exception as err:  # notification is best-effort
+                _LOGGER.debug("Oil rate notification failed: %s", err)
+
+    def _ai_oil_guard(self, updates: dict) -> None:
+        """Follow the oil level across the unit's resets, without writing.
+
+        The unit counts the oil down only in RAM and goes back to the last
+        value set with 00 19 (its "saved" level) after a power cycle and
+        on the schedule/hardware reads, ours on connect or Refresh and the
+        app's (verified: a Refresh took it from 94 back to 95 mL). Writing
+        the level back would fix the unit's count, but every 00 19 write
+        makes the unit beep, so HA keeps its own level instead: it follows
+        the unit's count-downs and ignores a rise that lands on the saved
+        level. Any other rise, or one from an empty bottle, is a refill
+        made in the app. A refill in the app back to the saved level can't
+        be told from a reset; refills go through the Oil Level number.
+        """
+        value = updates["oil_current_ml"]
+        tracked, saved = self._ai_oil_tracked, self._ai_oil_saved
+        last = self._ai_oil_unit_last
+        pending = self._ai_oil_pending
+        if pending is not None and self._ai_oil_expected is None:
+            if abs(value - pending) <= self._AI_OIL_JUMP_ML:
+                # Already there (also entered in the app): nothing to write.
+                self._ai_oil_pending = None
+                self._ai_oil_saved = value
+                self._ai_oil_follow(value, value)
+                return
+            _LOGGER.info(
+                "AI-Diffuser %s: writing the oil level entered while it was out "
+                "of reach (%.1f mL, unit reports %.1f mL)",
+                self._ble_name, pending, value,
+            )
+            self._ai_oil_show(updates, pending)
+            if self._hass is not None:
+                self._hass.async_create_task(self._ai_write_oil(pending))
+            return
+        if self._ai_oil_expected is not None:
+            if abs(value - self._ai_oil_expected) <= self._AI_OIL_JUMP_ML:
+                self._ai_oil_expected = None
+                self._ai_oil_follow(value, value)
+                return
+            if time.monotonic() < self._ai_oil_expected_until:
+                self._ai_oil_show(updates, tracked if tracked is not None else value)
+                return   # our write in flight: ignore the stale report
+            self._ai_oil_expected = None   # write never echoed: track again
+        if tracked is None:
+            self._ai_oil_follow(value, value)
+            return
+        ref = last if last is not None else tracked
+        if value <= ref + self._AI_OIL_JUMP_ML:
+            # Counting down (or noise): follow the drop. Without a previous
+            # unit reading (first report since HA started) the unit's own
+            # count is the newer one when it's lower.
+            if last is None:
+                level = min(tracked, value)
+            else:
+                level = max(0.0, tracked - max(0.0, last - value))
+            self._ai_oil_follow(round(level, 1), value)
+            self._ai_oil_show(updates, self._ai_oil_tracked)
+            return
+        reset = (
+            tracked > self._AI_OIL_EMPTY_ML
+            and (saved is None or abs(value - saved) <= self._AI_OIL_JUMP_ML)
+        )
+        if reset:
+            _LOGGER.info(
+                "AI-Diffuser %s: unit went back to its saved %.1f mL of oil "
+                "(power cycle or a schedule read); keeping %.1f mL",
+                self._ble_name, value, tracked,
+            )
+            # Whether this was a reset or a refill, the unit is now at its
+            # saved level. Remember it: without that every later rise would
+            # look like a reset too, and an app refill would never be seen.
+            self._ai_oil_saved = value
+            self._ai_oil_follow(tracked, value)
+            self._ai_oil_show(updates, tracked)
+            return
+        # A refill entered in the app, which also became the saved level.
+        self._ai_oil_saved = value
+        self._ai_oil_follow(value, value)
+
+    def _ai_oil_follow(self, level: float, unit_value: float) -> None:
+        """Set HA's level and remember the unit's own count it goes with."""
+        self._ai_oil_tracked = level
+        self._ai_oil_unit_last = unit_value
+        self._ai_oil_persist()
+
+    def _ai_oil_show(self, updates: dict, level: float) -> None:
+        """Report `level` instead of what the unit sent."""
+        updates["oil_current_ml"] = level
+        max_ml = updates.get("oil_max_ml") or self._state.oil_max_ml
+        if max_ml:
+            updates["oil_remaining"] = round(100 * level / max_ml)
+
+    @property
+    def ble_connect_diagnostics(self) -> dict:
+        """Connect-failure state and the AI-Diffuser oil tracking, for diagnostics."""
+        data = {
+            "unreachable": self._ble_unreachable,
+            "last_error": self._ble_last_error,
+        }
+        if self._ai_oil_store is not None:
+            data["ai_oil"] = self._ai_oil_data()
+        return data
+
+    def _ai_oil_data(self) -> dict:
+        return {
+            "tracked": self._ai_oil_tracked,
+            "saved": self._ai_oil_saved,
+            "pending": self._ai_oil_pending,
+            "unit_last": self._ai_oil_unit_last,
+        }
+
+    def _ai_oil_persist(self) -> None:
+        if self._ai_oil_store is not None:
+            self._ai_oil_store.async_delay_save(self._ai_oil_data, 60)
+
+    async def async_load_ai_oil(self) -> None:
+        """Load the tracked/saved oil levels kept across HA restarts."""
+        if not isinstance(self._protocol, AiDiffuserProtocol) or self._hass is None:
+            return
+        from homeassistant.helpers.storage import Store
+        self._ai_oil_store = Store(
+            self._hass, 1, f"{DOMAIN}.ai_diffuser_oil.{self._entry_id or self.unique_id}",
+        )
+        data = await self._ai_oil_store.async_load() or {}
+        self._ai_oil_tracked = data.get("tracked")
+        self._ai_oil_saved = data.get("saved")
+        self._ai_oil_pending = data.get("pending")
+        self._ai_oil_unit_last = data.get("unit_last")
+
+    async def _ai_write_oil(self, level: float, rate_mlh: float | None = None) -> bool:
+        """Write the oil level with 00 19 and remember it as the saved level."""
+        try:
+            frame = self._protocol.build_oil_set(level, rate_mlh)
+        except ValueError:
+            _LOGGER.debug("AI-Diffuser %s: oil settings not read yet", self._ble_name)
+            return False
+        self._ai_oil_expected = level
+        self._ai_oil_expected_until = time.monotonic() + 30
+        if not await self._ble_execute(frame):
+            self._ai_oil_expected = None
+            return False
+        self._ai_oil_saved = level
+        self._ai_oil_tracked = level
+        self._ai_oil_unit_last = level
+        self._ai_oil_pending = None
+        self._ai_oil_persist()
+        await self._ble_execute(self._protocol.build_oil_query())
+        return True
+
+    async def async_set_oil_level(self, level: float) -> None:
+        """Refill: set the oil now in the bottle (Oil Level number)."""
+        if not isinstance(self._protocol, AiDiffuserProtocol):
+            raise HomeAssistantError("Setting the oil level isn't supported on this device")
+        written = self._protocol.oil_capacity is not None and await self._ai_write_oil(level)
+        if written:
+            self._ai_oil_pending = None
+        else:
+            # Out of reach (or the oil settings, which the write carries,
+            # not read yet): keep the level and write it on the next oil
+            # report, so the refill isn't lost.
+            self._ai_oil_pending = level
+            self._ai_oil_tracked = level
+            self._ai_oil_persist()
+        self._state.oil_current_ml = level
+        if self._state.oil_max_ml:
+            self._state.oil_remaining = round(100 * level / self._state.oil_max_ml)
+        self._notify_state_changed()
+        if not written:
+            reason = self._ble_last_error or "no reply"
+            raise HomeAssistantError(
+                f"Could not reach {self._ble_name} over Bluetooth ({reason}). "
+                f"{level:g} mL is kept and will be written on the next connection."
+            )
+
+    async def async_set_oil_rate(self, rate_mlh: float) -> None:
+        """Set the consumption rate the unit counts the oil down with.
+
+        00 19 carries the level too: the level HA follows goes with it, so
+        changing the rate doesn't move the level.
+        """
+        if not isinstance(self._protocol, AiDiffuserProtocol):
+            raise HomeAssistantError("Setting the oil consumption isn't supported on this device")
+        level = self._ai_oil_tracked
+        if level is None:
+            level = self._state.oil_current_ml
+        if level is None or self._protocol.oil_capacity is None:
+            raise HomeAssistantError(
+                f"{self._ble_name}: the oil settings haven't been read yet, press Refresh"
+            )
+        if not await self._ai_write_oil(level, rate_mlh):
+            reason = self._ble_last_error or "no reply"
+            raise HomeAssistantError(
+                f"Could not set the oil consumption on {self._ble_name} ({reason})"
+            )
 
     async def _set_ai_diffuser_active_slot(self, **changes) -> bool:
         """Edit the slot the unit is in (the single Start/End/Work/Pause entities).
@@ -2077,6 +2740,10 @@ class ScentDiffuserDevice:
                         if not full:
                             return
                         await asyncio.sleep(1.0)
+                    light_query = getattr(self._protocol, "build_light_query", None)
+                    if light_query is not None:
+                        await self._ble_send(light_query())
+                        await asyncio.sleep(0.5)
                     # Replies on a link without notifications are lost.
                     if self._ble_notify_subscribed:
                         self._ble_full_refresh_ts = started
@@ -2114,6 +2781,11 @@ class ScentDiffuserDevice:
                     # only carries the *remaining* times). We write every
                     # weekday identically, so today's is representative.
                     # Device weekday numbering: 0 = Sun, 1 = Mon … 6 = Sat.
+                    # AFT Aroma reports its schedule slots on request only.
+                    schedule_query = getattr(self._protocol, "build_schedule_query", None)
+                    if schedule_query is not None:
+                        await self._ble_send(schedule_query())
+                        await asyncio.sleep(0.3)
                     freq_query = getattr(self._protocol, "build_work_frequency_query", None)
                     if freq_query is not None:
                         weekday = (datetime.now().weekday() + 1) % 7
@@ -2299,6 +2971,17 @@ class ScentDiffuserDevice:
 
     async def async_shutdown(self) -> None:
         """Clean up resources."""
+        if self._ai_oil_store is not None:
+            # The delayed save is only flushed when HA stops; a reload
+            # within its minute would lose a refill waiting to be written.
+            try:
+                await self._ai_oil_store.async_save(self._ai_oil_data())
+            except Exception as err:
+                _LOGGER.warning("Could not save the oil level of %s: %s", self._ble_name, err)
+        if self._cycle_timer is not None:
+            self._cycle_timer.cancel()
+            self._cycle_timer = None
+        self._cycle_anchor = None
         if self._momentary_task and not self._momentary_task.done():
             self._momentary_task.cancel()
         if self._ble_disconnect_task and not self._ble_disconnect_task.done():

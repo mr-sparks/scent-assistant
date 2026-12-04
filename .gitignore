@@ -20,3 +20,4 @@ ble_interactive.py
 
 # Reverse-engineering working area — APKs and decompiled output (not redistributable)
 apks/
+!tests/ha/test_*.py
