@@ -187,6 +187,9 @@ class ScentDiffuserDevice:
         # power/phase evidence from that notification.
         self._power_revision = 0
         self._phase_revision = 0
+        # The two revisions as they stood when the last command was written,
+        # i.e. after the connect and its handshake reads.
+        self._sent_revisions = (0, 0)
         # Whether a BLE state read has completed since setup, and when
         # the last advertisement-triggered retry of it was started.
         # Set by the first notification that carries state, not by sending
@@ -1008,6 +1011,9 @@ class ScentDiffuserDevice:
         if not await self._ble_connect():
             return False
         nack_mark = self._ble_nack_seq
+        # Reports that came in while connecting describe the state before
+        # this command; only what arrives from here on can contradict it.
+        self._sent_revisions = (self._power_revision, self._phase_revision)
         try:
             success = await self._ble_send(data)
         except (BleakError, asyncio.TimeoutError, OSError) as err:
@@ -1304,15 +1310,17 @@ class ScentDiffuserDevice:
         """Turn device on or off."""
         # Try BLE
         if self._ble_address:
-            power_revision = self._power_revision
-            phase_revision = self._phase_revision
+            self._sent_revisions = (self._power_revision, self._phase_revision)
             cmd = self._protocol.build_power(on)
             if await self._ble_execute(cmd):
+                power_revision, phase_revision = self._sent_revisions
                 if self._power_revision == power_revision:
                     self._state.power = on
-                # A report received during the command wins over this guess,
-                # including an off/unknown report that disagrees with it.
-                if self._phase_revision == phase_revision:
+                # A report received after the write wins over this guess,
+                # and so does a phase the unit had already reported.
+                if self._phase_revision == phase_revision and (
+                    not on or self._state.phase in ("off", "unknown")
+                ):
                     self._state.phase = "idle" if on else "off"
                 self._notify_state_changed()
                 return True
