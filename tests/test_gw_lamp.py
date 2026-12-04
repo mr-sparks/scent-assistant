@@ -147,19 +147,27 @@ class LampSwitchSetupTests(unittest.IsolatedAsyncioTestCase):
             await MODULES.switch.async_setup_entry(hass, entry, added.extend)
         return added
 
-    async def test_gw_device_gets_lamp_switch(self):
-        for dtype in (DeviceType.SCENT_MARKETING_GW, DeviceType.SCENT_MARKETING_GW_XOR):
-            with self.subTest(device_type=dtype):
-                device = gw_device(dtype, address=f"02:00:00:00:00:0{len(dtype)}")
-                added = await self._collect(device)
-                by_name = {e._attr_name: e for e in added}
-                self.assertIn("Power", by_name)
-                self.assertIn("Child lock", by_name)
-                self.assertIn("Lamp", by_name)
-                lamp = by_name["Lamp"]
-                self.assertEqual(lamp._attr_unique_id, f"{device.unique_id}_lamp")
-                # GW has no verified fan write — no Fan switch.
-                self.assertNotIn("Fan", by_name)
+    async def test_gw_device_gets_lamp_switch_once_it_reports_a_light(self):
+        device = gw_device(DeviceType.SCENT_MARKETING_GW, address="02:00:00:00:00:01")
+        added = await self._collect(device)
+        by_name = {e._attr_name: e for e in added}
+        self.assertIn("Power", by_name)
+        self.assertIn("Child lock", by_name)
+        # No DP 11 report yet: the unit may have no lamp.
+        self.assertNotIn("Lamp", by_name)
+        # GW has no verified fan write — no Fan switch.
+        self.assertNotIn("Fan", by_name)
+
+        device.state.light_on = False
+        added = await self._collect(device)
+        by_name = {e._attr_name: e for e in added}
+        self.assertEqual(by_name["Lamp"]._attr_unique_id, f"{device.unique_id}_lamp")
+
+    async def test_encrypted_gw_gets_no_lamp_switch_yet(self):
+        device = gw_device(DeviceType.SCENT_MARKETING_GW_XOR, address="02:00:00:00:00:02")
+        device.state.light_on = False
+        added = await self._collect(device)
+        self.assertNotIn("Lamp", {e._attr_name for e in added})
 
     async def test_ak_device_still_gets_lamp_and_program(self):
         device = gw_device(DeviceType.SCENT_MARKETING_AK, address="02:00:00:00:00:0A")
@@ -174,6 +182,7 @@ class LampSwitchSetupTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_lamp_switch_calls_device_set_lamp(self):
         device = gw_device()
+        device.state.light_on = False
         added = await self._collect(device)
         lamp = next(e for e in added if e._attr_name == "Lamp")
         device.set_lamp = AsyncMock(return_value=True)

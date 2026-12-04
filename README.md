@@ -211,7 +211,7 @@ Detected by manufacturer data (IDs `0x460C` / `0xF001`), e.g. Jcloud JC-A311. En
 
 | Entity | Type | Description |
 |--------|------|-------------|
-| Lamp | Switch | Auxiliary LED lamp (DP 11 light) |
+| Lamp | Switch | Auxiliary LED lamp (DP 11 light); appears once the unit has reported a lamp, not on the encrypted variant yet |
 | Child Lock | Switch | Lock physical buttons (DP 3) |
 | Detection diagnostic | Sensor | Advertisement metadata (PID, WiFi flag, …) |
 

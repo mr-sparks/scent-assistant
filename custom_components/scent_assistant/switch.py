@@ -21,16 +21,6 @@ SCENT_MARKETING_TYPES = {
     DeviceType.SCENT_MARKETING_GW_XOR,
 }
 
-# Families whose lamp we can drive over BLE. AK exposes the lamp as a bit
-# of the 0x2D control bitmask; the GW family as DP 11 (light). Both protocol
-# classes build the command and parse the reported state — only the entity
-# was missing for GW.
-LAMP_SWITCH_TYPES = {
-    DeviceType.SCENT_MARKETING_AK,
-    DeviceType.SCENT_MARKETING_GW,
-    DeviceType.SCENT_MARKETING_GW_XOR,
-}
-
 
 async def async_setup_entry(
     hass: HomeAssistant,
@@ -53,13 +43,23 @@ async def async_setup_entry(
     # Scent Marketing devices expose extra controls when running on BLE.
     if device.device_type in SCENT_MARKETING_TYPES and not is_cloud:
         entities.append(DiffuserLockSwitch(device, entry))
-        if device.device_type in LAMP_SWITCH_TYPES:
-            # AK: the control bitmask carries a lamp bit. GW: DP-11 (light).
+        if device.device_type == DeviceType.SCENT_MARKETING_AK:
+            # AK: the control bitmask carries a lamp bit.
             # (The fan switch is already added above via `device.fan_present`,
             # which is True for AK; appending it here too would register a
             # second entity with the same `_fan` unique_id and HA would
             # reject the duplicate.)
             entities.append(DiffuserLampSwitch(device, entry))
+        elif device.device_type == DeviceType.SCENT_MARKETING_GW:
+            # GW: DP 11 (light). Not every GW unit has a lamp, so the
+            # switch appears once the unit has reported DP 11. The
+            # encrypted variant is left out until its write is confirmed
+            # on hardware.
+            add_when_present(
+                hass, entry, device, async_add_entities,
+                [DiffuserLampSwitch(device, entry)],
+                lambda: True if device.state.light_on is not None else None,
+            )
         if device.device_type == DeviceType.SCENT_MARKETING_AK:
             # V3 AK devices have a separate program-enabled toggle that
             # is distinct from Power. We register the entity for every
