@@ -32,6 +32,14 @@ from .const import (
     BLE_REFRESH_INTERVAL_MIN_SECONDS,
     CONF_AFT_PIN,
     AFT_DEFAULT_PIN,
+    CONF_OIL_ESTIMATION_ENABLED,
+    CONF_OIL_BOTTLE_CAPACITY_ML,
+    CONF_OIL_FULL_DUTY_MLH,
+    CONF_OIL_LOW_THRESHOLD_PERCENT,
+    OIL_ESTIMATE_TYPES,
+    DEFAULT_OIL_BOTTLE_CAPACITY_ML,
+    DEFAULT_OIL_FULL_DUTY_CONSUMPTION_MLH,
+    DEFAULT_OIL_LOW_THRESHOLD_PERCENT,
     DeviceType,
 )
 from .protocol_ble import (
@@ -106,17 +114,8 @@ class ScentDiffuserConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     def async_supports_options_flow(
         cls, config_entry: config_entries.ConfigEntry
     ) -> bool:
-        """Offer options only to BLE entries with a timed refresh."""
-        data = config_entry.data
-        if data.get(CONF_CONNECTION_MODE, "ble") != "ble":
-            return False
-        # A downgrade can leave a type this release lacks; raising here
-        # would fail HA's config entry list.
-        try:
-            protocol = get_protocol(DeviceType(data.get(CONF_DEVICE_TYPE, "aroma_link")))
-        except ValueError:
-            return False
-        return protocol.periodic_refresh
+        """Offer options to entries with a timed refresh or an oil estimate."""
+        return _has_refresh_option(config_entry) or _has_oil_option(config_entry)
 
     def _create_ble_entry(self) -> config_entries.ConfigFlowResult:
         """Build the BLE-mode config entry. Shared by all BLE setup paths."""
@@ -493,6 +492,27 @@ class ScentDiffuserConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         )
 
 
+def _entry_device_type(entry: config_entries.ConfigEntry) -> DeviceType | None:
+    # A downgrade can leave a type this release lacks; raising here would
+    # fail HA's config entry list.
+    try:
+        return DeviceType(entry.data.get(CONF_DEVICE_TYPE, "aroma_link"))
+    except ValueError:
+        return None
+
+
+def _has_refresh_option(entry: config_entries.ConfigEntry) -> bool:
+    """BLE entries whose protocol asks for a timed refresh."""
+    if entry.data.get(CONF_CONNECTION_MODE, "ble") != "ble":
+        return False
+    device_type = _entry_device_type(entry)
+    return device_type is not None and get_protocol(device_type).periodic_refresh
+
+
+def _has_oil_option(entry: config_entries.ConfigEntry) -> bool:
+    return _entry_device_type(entry) in OIL_ESTIMATE_TYPES
+
+
 class ScentDiffuserOptionsFlow(config_entries.OptionsFlow):
     """Handle options for a Scent Diffuser entry."""
 
@@ -502,25 +522,54 @@ class ScentDiffuserOptionsFlow(config_entries.OptionsFlow):
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> config_entries.ConfigFlowResult:
-        """Set the BLE refresh interval."""
+        """Set the BLE refresh interval and the optional oil estimate."""
+        refresh = _has_refresh_option(self._entry)
+        oil = _has_oil_option(self._entry)
         if user_input is not None:
             options = dict(self._entry.options)
-            options.pop(CONF_REFRESH_INTERVAL, None)
-            interval = user_input[CONF_REFRESH_INTERVAL]
-            if interval != BLE_REFRESH_INTERVAL_SECONDS:
-                options[CONF_REFRESH_INTERVAL] = interval
+            if refresh:
+                options.pop(CONF_REFRESH_INTERVAL, None)
+                interval = user_input[CONF_REFRESH_INTERVAL]
+                if interval != BLE_REFRESH_INTERVAL_SECONDS:
+                    options[CONF_REFRESH_INTERVAL] = interval
+            if oil:
+                # Stored only once the estimate has been switched on, so an
+                # entry that never used it keeps its options untouched.
+                if user_input[CONF_OIL_ESTIMATION_ENABLED] or CONF_OIL_ESTIMATION_ENABLED in options:
+                    for key in (
+                        CONF_OIL_ESTIMATION_ENABLED, CONF_OIL_BOTTLE_CAPACITY_ML,
+                        CONF_OIL_FULL_DUTY_MLH, CONF_OIL_LOW_THRESHOLD_PERCENT,
+                    ):
+                        options[key] = user_input[key]
             return self.async_create_entry(data=options)
 
-        current = self._entry.options.get(
-            CONF_REFRESH_INTERVAL, BLE_REFRESH_INTERVAL_SECONDS
-        )
-        current = max(BLE_REFRESH_INTERVAL_MIN_SECONDS, int(current))
-        return self.async_show_form(
-            step_id="init",
-            data_schema=vol.Schema({
-                vol.Required(CONF_REFRESH_INTERVAL, default=current): vol.All(
-                    vol.Coerce(int),
-                    vol.Range(min=BLE_REFRESH_INTERVAL_MIN_SECONDS, max=3600),
-                ),
-            }),
-        )
+        current_options = self._entry.options
+        schema: dict = {}
+        if refresh:
+            current = current_options.get(CONF_REFRESH_INTERVAL, BLE_REFRESH_INTERVAL_SECONDS)
+            current = max(BLE_REFRESH_INTERVAL_MIN_SECONDS, int(current))
+            schema[vol.Required(CONF_REFRESH_INTERVAL, default=current)] = vol.All(
+                vol.Coerce(int),
+                vol.Range(min=BLE_REFRESH_INTERVAL_MIN_SECONDS, max=3600),
+            )
+        if oil:
+            schema[vol.Required(
+                CONF_OIL_ESTIMATION_ENABLED,
+                default=bool(current_options.get(CONF_OIL_ESTIMATION_ENABLED, False)),
+            )] = bool
+            schema[vol.Required(
+                CONF_OIL_BOTTLE_CAPACITY_ML,
+                default=float(current_options.get(
+                    CONF_OIL_BOTTLE_CAPACITY_ML, DEFAULT_OIL_BOTTLE_CAPACITY_ML)),
+            )] = vol.All(vol.Coerce(float), vol.Range(min=1, max=20000))
+            schema[vol.Required(
+                CONF_OIL_FULL_DUTY_MLH,
+                default=float(current_options.get(
+                    CONF_OIL_FULL_DUTY_MLH, DEFAULT_OIL_FULL_DUTY_CONSUMPTION_MLH)),
+            )] = vol.All(vol.Coerce(float), vol.Range(min=0, max=100))
+            schema[vol.Required(
+                CONF_OIL_LOW_THRESHOLD_PERCENT,
+                default=float(current_options.get(
+                    CONF_OIL_LOW_THRESHOLD_PERCENT, DEFAULT_OIL_LOW_THRESHOLD_PERCENT)),
+            )] = vol.All(vol.Coerce(float), vol.Range(min=0, max=100))
+        return self.async_show_form(step_id="init", data_schema=vol.Schema(schema))

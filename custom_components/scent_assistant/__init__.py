@@ -25,6 +25,11 @@ from .const import (
     CONF_CONNECTION_MODE,
     CONF_AFT_PIN,
     CONF_AFT_SLOT,
+    CONF_OIL_ESTIMATION_ENABLED,
+    CONF_OIL_BOTTLE_CAPACITY_ML,
+    CONF_OIL_FULL_DUTY_MLH,
+    CONF_OIL_LOW_THRESHOLD_PERCENT,
+    OIL_ESTIMATE_TYPES,
     CONF_MOMENTARY_SECONDS,
     CONF_REFRESH_INTERVAL,
     BLE_REFRESH_INTERVAL_SECONDS,
@@ -36,12 +41,20 @@ from .const import (
     DeviceType,
 )
 from .device import ScentDiffuserDevice
+from .estimated_oil import OIL_ESTIMATION_INTERVAL, OilEstimator
 from .protocol_ble import ScheduleSlot, ScheduleSetup, detect_device_type
 from .protocol_cloud import AromaLinkCloudClient
 
 _LOGGER = logging.getLogger(__name__)
 
-PLATFORMS = ["switch", "sensor", "number", "time", "button", "light", "select"]
+_OIL_OPTION_KEYS = (
+    CONF_OIL_ESTIMATION_ENABLED,
+    CONF_OIL_BOTTLE_CAPACITY_ML,
+    CONF_OIL_FULL_DUTY_MLH,
+    CONF_OIL_LOW_THRESHOLD_PERCENT,
+)
+
+PLATFORMS = ["switch", "sensor", "number", "time", "button", "light", "select", "binary_sensor"]
 
 SERVICE_SET_SCHEDULE = "set_schedule"
 
@@ -371,8 +384,54 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             schema=SET_SCHEDULE_SCHEMA,
         )
 
+    await _setup_oil_estimator(hass, entry, device)
+
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     return True
+
+
+async def _setup_oil_estimator(
+    hass: HomeAssistant, entry: ConfigEntry, device: ScentDiffuserDevice
+) -> None:
+    """Create the optional oil estimate. Nothing is set up while it is off."""
+    device.oil_estimator = None
+    wanted = bool(entry.options.get(CONF_OIL_ESTIMATION_ENABLED))
+    oil_options = tuple(entry.options.get(key) for key in _OIL_OPTION_KEYS)
+
+    async def _oil_options_updated(hass: HomeAssistant, entry: ConfigEntry) -> None:
+        # The entities exist only while the estimate is on, so any change
+        # to these options is applied by setting the entry up again.
+        if tuple(entry.options.get(key) for key in _OIL_OPTION_KEYS) != oil_options:
+            hass.config_entries.async_schedule_reload(entry.entry_id)
+
+    entry.async_on_unload(entry.add_update_listener(_oil_options_updated))
+    if not wanted or device.device_type not in OIL_ESTIMATE_TYPES:
+        return
+    try:
+        estimator = OilEstimator(hass, device, entry)
+        await estimator.async_load()
+    except Exception:  # the estimate must never keep a diffuser from loading
+        _LOGGER.exception("Could not start the oil estimate for %s", entry.title)
+        return
+    device.oil_estimator = estimator
+
+    async def _advance(now=None) -> None:
+        try:
+            await estimator.async_advance()
+        except Exception:
+            _LOGGER.exception("Oil estimate update failed for %s", entry.title)
+
+    entry.async_on_unload(
+        async_track_time_interval(hass, _advance, OIL_ESTIMATION_INTERVAL)
+    )
+
+    async def _final_save() -> None:
+        try:
+            await estimator.async_advance(force_save=True)
+        except Exception:
+            _LOGGER.exception("Could not save the oil estimate for %s", entry.title)
+
+    entry.async_on_unload(_final_save)
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:

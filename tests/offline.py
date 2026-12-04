@@ -6,6 +6,7 @@ Only external HA/BLE/HTTP dependencies are stubbed, within a scoped sys.modules
 patch; the returned module objects retain those stubs. Transport construction
 fails closed. These are offline unit tests, not HA runtime or hardware tests.
 """
+from datetime import datetime
 from importlib import import_module
 from pathlib import Path
 import sys
@@ -58,6 +59,7 @@ def load_modules():
     module("homeassistant.components")
     module("homeassistant.components.bluetooth")
     for name, entity_name in (
+        ("binary_sensor", "BinarySensorEntity"), ("button", "ButtonEntity"),
         ("number", "NumberEntity"), ("select", "SelectEntity"),
         ("sensor", "SensorEntity"), ("switch", "SwitchEntity"),
         ("time", "TimeEntity"),
@@ -66,8 +68,12 @@ def load_modules():
     stubs["homeassistant.components.number"].NumberMode = SimpleNamespace(
         BOX="box", SLIDER="slider"
     )
+    stubs["homeassistant.components.number"].NumberDeviceClass = SimpleNamespace(
+        VOLUME_STORAGE="volume_storage"
+    )
     stubs["homeassistant.components.sensor"].SensorDeviceClass = SimpleNamespace(
-        BATTERY="battery", DURATION="duration", ENUM="enum"
+        BATTERY="battery", DURATION="duration", ENUM="enum",
+        VOLUME_STORAGE="volume_storage",
     )
     stubs["homeassistant.components.sensor"].SensorStateClass = SimpleNamespace(
         MEASUREMENT="measurement"
@@ -77,6 +83,7 @@ def load_modules():
         "homeassistant.const",
         EntityCategory=SimpleNamespace(CONFIG="config", DIAGNOSTIC="diagnostic"),
         PERCENTAGE="%", UnitOfTime=SimpleNamespace(SECONDS="s"),
+        UnitOfVolume=SimpleNamespace(MILLILITERS="mL"),
     )
     module("homeassistant.core", HomeAssistant=object, CoreState=object)
     module("homeassistant.exceptions", HomeAssistantError=HomeAssistantError)
@@ -86,6 +93,23 @@ def load_modules():
     module("homeassistant.helpers.entity", Entity=Entity)
     module("homeassistant.helpers.entity_platform", AddEntitiesCallback=object)
 
+    class MemoryStore:
+        """Stands in for HA's Store; keeps what was saved in memory."""
+
+        def __init__(self, hass, version, key):
+            self.key = key
+            self.data = None
+
+        async def async_load(self):
+            return self.data
+
+        async def async_save(self, data):
+            self.data = data
+
+    module("homeassistant.helpers.storage", Store=MemoryStore)
+    module("homeassistant.util")
+    module("homeassistant.util.dt", now=lambda: datetime.now().astimezone())
+
     # Avoid integration __init__.py: it registers real HA services and is outside
     # this test's contract. Relative imports still resolve the real source files.
     package = "_scent_assistant_offline_tests"
@@ -94,7 +118,8 @@ def load_modules():
     root.__path__ = [str(source)]
     stubs[package] = root
     names = ("const", "protocol_ble", "device", "timer_entity",
-             "number", "select", "sensor", "switch", "time")
+             "number", "select", "sensor", "switch", "time",
+             "estimated_oil")
     with patch.dict(sys.modules, stubs):
         return SimpleNamespace(**{
             name: import_module(f"{package}.{name}") for name in names

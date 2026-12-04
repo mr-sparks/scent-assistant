@@ -784,3 +784,28 @@ DEFAULT_WORK_DURATION = 10    # seconds
 DEFAULT_PAUSE_DURATION = 120  # seconds
 DEFAULT_CONNECT_TIMEOUT = 15  # BLE connect seconds
 DEFAULT_RECONNECT_DELAY = 30  # seconds between reconnect attempts
+
+# ---------------------------------------------------------------------------
+# Estimated oil (optional, per entry)
+# ---------------------------------------------------------------------------
+CONF_OIL_ESTIMATION_ENABLED = "oil_estimation_enabled"
+CONF_OIL_BOTTLE_CAPACITY_ML = "oil_bottle_capacity_ml"
+CONF_OIL_FULL_DUTY_MLH = "oil_full_duty_consumption_mlh"
+CONF_OIL_LOW_THRESHOLD_PERCENT = "oil_low_threshold_percent"
+DEFAULT_OIL_ESTIMATION_ENABLED = False
+DEFAULT_OIL_BOTTLE_CAPACITY_ML = 1000.0
+DEFAULT_OIL_FULL_DUTY_CONSUMPTION_MLH = 2.25
+DEFAULT_OIL_LOW_THRESHOLD_PERCENT = 10.0
+# Families the estimate is offered for: one schedule whose window and
+# work/pause durations HA knows. Left out are families with several
+# independent timers (Scent Tech, AI-Diffuser), with their own oil count
+# (AI-Diffuser, AFT Aroma) or without a schedule in HA (Scentiment,
+# Aromasound).
+OIL_ESTIMATE_TYPES = frozenset({
+    DeviceType.AROMA_LINK,
+    DeviceType.TUYA_BLE,
+    DeviceType.SCENT_MARKETING_AK,
+    DeviceType.SCENT_MARKETING_GW,
+    DeviceType.SCENT_MARKETING_GW_XOR,
+    DeviceType.AROMELY_ARO_MAX,
+})

@@ -23,10 +23,17 @@ from homeassistant.const import EntityCategory, UnitOfVolume
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
-DEFAULT_OIL_ESTIMATION_ENABLED = False
-DEFAULT_OIL_BOTTLE_CAPACITY_ML = 1000.0
-DEFAULT_OIL_FULL_DUTY_CONSUMPTION_MLH = 2.25
-DEFAULT_OIL_LOW_THRESHOLD_PERCENT = 10.0
+from .const import (
+    CONF_OIL_BOTTLE_CAPACITY_ML,
+    CONF_OIL_ESTIMATION_ENABLED,
+    CONF_OIL_FULL_DUTY_MLH,
+    CONF_OIL_LOW_THRESHOLD_PERCENT,
+    DEFAULT_OIL_BOTTLE_CAPACITY_ML,
+    DEFAULT_OIL_ESTIMATION_ENABLED,
+    DEFAULT_OIL_FULL_DUTY_CONSUMPTION_MLH,
+    DEFAULT_OIL_LOW_THRESHOLD_PERCENT,
+)
+
 OIL_ESTIMATION_INTERVAL = timedelta(minutes=1)
 OIL_PERSIST_INTERVAL = timedelta(minutes=15)
 
@@ -199,10 +206,12 @@ class OilEstimator:
         self.device = device
         self.entry = entry
         options = entry.options
-        self.enabled = bool(options.get("oil_estimation_enabled", DEFAULT_OIL_ESTIMATION_ENABLED))
-        self.capacity_ml = max(1.0, float(options.get("oil_bottle_capacity_ml", DEFAULT_OIL_BOTTLE_CAPACITY_ML)))
-        self.full_duty_mlh = max(0.0, float(options.get("oil_full_duty_consumption_mlh", DEFAULT_OIL_FULL_DUTY_CONSUMPTION_MLH)))
-        self.low_threshold_percent = max(0.0, min(100.0, float(options.get("oil_low_threshold_percent", DEFAULT_OIL_LOW_THRESHOLD_PERCENT))))
+        self.enabled = bool(options.get(CONF_OIL_ESTIMATION_ENABLED, DEFAULT_OIL_ESTIMATION_ENABLED))
+        self.capacity_ml = max(1.0, float(options.get(CONF_OIL_BOTTLE_CAPACITY_ML, DEFAULT_OIL_BOTTLE_CAPACITY_ML)))
+        self.full_duty_mlh = max(0.0, float(options.get(CONF_OIL_FULL_DUTY_MLH, DEFAULT_OIL_FULL_DUTY_CONSUMPTION_MLH)))
+        self.low_threshold_percent = max(0.0, min(100.0, float(options.get(CONF_OIL_LOW_THRESHOLD_PERCENT, DEFAULT_OIL_LOW_THRESHOLD_PERCENT))))
+        # Why the last step counted nothing, for diagnostics (None = it counted).
+        self.idle_reason: str | None = "not started"
         self._store = Store(hass, 1, f"scent_assistant_oil_estimate_{entry.entry_id}")
         self.remaining_ml = self.capacity_ml
         self.last_update: datetime | None = None
@@ -257,41 +266,68 @@ class OilEstimator:
         })
         self._last_saved = now
 
-    def _compute_for_current_state(self, start: datetime, end: datetime) -> float:
-        """Evaluate consumption for [start, end) against the current device state."""
-        state = self.device.state
-        # Radar mode does not follow the time-of-day schedule.
-        if getattr(state, "radar_mode", None) == 1:
-            return self.remaining_ml
-
-        window_known = getattr(self.device, "schedule_window_read", False)
-        durations_known = getattr(self.device, "schedule_durations_read", False)
-
-        start_minute = None
-        end_minute = None
+    def _duty_inputs(self) -> tuple[int | None, int | None, int | None, int | None]:
+        """Window and work/pause of the schedule the unit is running, if known."""
+        device = self.device
+        state = device.state
+        start_minute = end_minute = None
         if (
-            window_known
+            getattr(device, "schedule_window_read", False)
             and None not in (state.start_hour, state.start_minute, state.end_hour, state.end_minute)
         ):
             start_minute = state.start_hour * 60 + state.start_minute
             end_minute = state.end_hour * 60 + state.end_minute
+        work = pause = None
+        if getattr(state, "schedule_custom_mode", None) is False:
+            # Level mode (Scent Marketing): the unit runs the work/pause of
+            # the selected grade, not the stored custom pair.
+            table = getattr(state, "grade_table", None) or []
+            index = (state.intensity or 0) - 1
+            if 0 <= index < len(table) and table[index]:
+                work, pause = table[index]
+        elif getattr(device, "schedule_durations_read", False):
+            work, pause = state.work_seconds, state.pause_seconds
+        return start_minute, end_minute, work, pause
 
-        work_seconds = state.work_seconds if durations_known else None
-        pause_seconds = state.pause_seconds if durations_known else None
-
+    def _compute_for_current_state(self, start: datetime, end: datetime) -> float:
+        """Evaluate consumption for [start, end) against the current device state."""
+        state = self.device.state
+        start_minute, end_minute, work, pause = self._duty_inputs()
+        # Aroma-Link over Bluetooth reports every weekday's slots; those
+        # are exact where the single window above is today's summary.
+        week_slots = getattr(state, "week_slots", None) or None
+        if getattr(state, "radar_mode", None) == 1:
+            # Radar mode does not follow the time-of-day schedule.
+            self.idle_reason = "radar mode"
+        elif state.power is None:
+            self.idle_reason = "power state unknown"
+        elif not state.power:
+            self.idle_reason = "off"
+        elif state.schedule_enabled is False:
+            self.idle_reason = "schedule disabled"
+        elif week_slots is None and start_minute is None:
+            self.idle_reason = "schedule window not read"
+        elif week_slots is None and (not work or pause is None):
+            self.idle_reason = "work/pause durations not known"
+        else:
+            self.idle_reason = None
+        if self.idle_reason is not None:
+            return self.remaining_ml
         return estimate_consumption_ml(
             remaining_ml=self.remaining_ml,
             start=start,
             end=end,
-            is_on=state.power,
-            schedule_enabled=state.schedule_enabled,
+            is_on=True,
+            # Several families never report a separate program flag; there
+            # a powered unit runs its schedule.
+            schedule_enabled=True,
             start_minute=start_minute,
             end_minute=end_minute,
-            work_seconds=work_seconds,
-            pause_seconds=pause_seconds,
+            work_seconds=work,
+            pause_seconds=pause,
             full_duty_consumption_mlh=self.full_duty_mlh,
             weekday_mask=state.weekday_mask,
-            week_slots=state.week_slots if window_known else None,
+            week_slots=week_slots,
         )
 
     async def async_advance(self, now: datetime | None = None, *, force_save: bool = False) -> None:
@@ -303,48 +339,6 @@ class OilEstimator:
             previous = self._to_local(self.last_update) if self.last_update is not None else None
             if previous is not None and now > previous:
                 self.remaining_ml = self._compute_for_current_state(previous, now)
-                self.last_update = now
-            elif previous is None:
-                self.last_update = now
-            await self._save(force=force_save)
-        self._notify()
-
-    async def async_advance_snapshot(
-        self,
-        *,
-        is_on: bool | None,
-        schedule_enabled: bool | None,
-        start_minute: int | None,
-        end_minute: int | None,
-        work_seconds: int | None,
-        pause_seconds: int | None,
-        weekday_mask: int | None = None,
-        week_slots: list[list[dict[str, Any]]] | None = None,
-        radar_mode: int | None = None,
-        now: datetime | None = None,
-        force_save: bool = False,
-    ) -> None:
-        """Advance using a pre-mutation state snapshot (used by BLE notifications)."""
-        if not self.enabled:
-            return
-        async with self._lock:
-            now = self._to_local(now) if now is not None else self._now()
-            previous = self._to_local(self.last_update) if self.last_update is not None else None
-            if previous is not None and now > previous and radar_mode != 1:
-                self.remaining_ml = estimate_consumption_ml(
-                    remaining_ml=self.remaining_ml,
-                    start=previous,
-                    end=now,
-                    is_on=is_on,
-                    schedule_enabled=schedule_enabled,
-                    start_minute=start_minute,
-                    end_minute=end_minute,
-                    work_seconds=work_seconds,
-                    pause_seconds=pause_seconds,
-                    full_duty_consumption_mlh=self.full_duty_mlh,
-                    weekday_mask=weekday_mask,
-                    week_slots=week_slots,
-                )
                 self.last_update = now
             elif previous is None:
                 self.last_update = now
@@ -370,10 +364,10 @@ class OilEstimator:
             previous = self._to_local(self.last_update) if self.last_update is not None else None
             if self.enabled and previous is not None and now > previous:
                 self.remaining_ml = self._compute_for_current_state(previous, now)
-            self.enabled = bool(options.get("oil_estimation_enabled", DEFAULT_OIL_ESTIMATION_ENABLED))
-            self.capacity_ml = max(1.0, float(options.get("oil_bottle_capacity_ml", DEFAULT_OIL_BOTTLE_CAPACITY_ML)))
-            self.full_duty_mlh = max(0.0, float(options.get("oil_full_duty_consumption_mlh", DEFAULT_OIL_FULL_DUTY_CONSUMPTION_MLH)))
-            self.low_threshold_percent = max(0.0, min(100.0, float(options.get("oil_low_threshold_percent", DEFAULT_OIL_LOW_THRESHOLD_PERCENT))))
+            self.enabled = bool(options.get(CONF_OIL_ESTIMATION_ENABLED, DEFAULT_OIL_ESTIMATION_ENABLED))
+            self.capacity_ml = max(1.0, float(options.get(CONF_OIL_BOTTLE_CAPACITY_ML, DEFAULT_OIL_BOTTLE_CAPACITY_ML)))
+            self.full_duty_mlh = max(0.0, float(options.get(CONF_OIL_FULL_DUTY_MLH, DEFAULT_OIL_FULL_DUTY_CONSUMPTION_MLH)))
+            self.low_threshold_percent = max(0.0, min(100.0, float(options.get(CONF_OIL_LOW_THRESHOLD_PERCENT, DEFAULT_OIL_LOW_THRESHOLD_PERCENT))))
             self.remaining_ml = min(self.remaining_ml, self.capacity_ml)
             self.last_update = now
             await self._save(force=True)
@@ -444,9 +438,15 @@ class EstimatedOilSensor(_EstimatedOilEntity, SensorEntity):
 
     _attr_name = "Estimated oil remaining"
     _attr_icon = "mdi:cup-water"
-    _attr_device_class = SensorDeviceClass.VOLUME
+    # VOLUME_STORAGE is the class for a stored amount; VOLUME is a
+    # consumed total and may not be combined with MEASUREMENT.
+    _attr_device_class = SensorDeviceClass.VOLUME_STORAGE
     _attr_native_unit_of_measurement = UnitOfVolume.MILLILITERS
     _attr_state_class = SensorStateClass.MEASUREMENT
+
+    @property
+    def extra_state_attributes(self) -> dict:
+        return {"not_counting_because": self.estimator.idle_reason}
 
     def __init__(self, estimator: OilEstimator) -> None:
         super().__init__(estimator, "remaining")
@@ -461,7 +461,7 @@ class EstimatedOilNumber(_EstimatedOilEntity, NumberEntity):
 
     _attr_name = "Estimated oil volume"
     _attr_icon = "mdi:cup-water"
-    _attr_device_class = NumberDeviceClass.VOLUME
+    _attr_device_class = NumberDeviceClass.VOLUME_STORAGE
     _attr_native_unit_of_measurement = UnitOfVolume.MILLILITERS
     _attr_native_min_value = 0.0
     _attr_native_step = 0.1
@@ -499,7 +499,7 @@ class OilRefillButton(_EstimatedOilEntity, ButtonEntity):
 class EstimatedLowOilBinarySensor(_EstimatedOilEntity, BinarySensorEntity):
     """Low-oil alert derived from estimated volume and configured threshold."""
 
-    _attr_name = "Low oil"
+    _attr_name = "Estimated oil low"
     _attr_icon = "mdi:water-alert"
 
     def __init__(self, estimator: OilEstimator) -> None:

@@ -71,6 +71,11 @@ async def async_setup_entry(
             for slot in timer_slots_for(device)
             for field in ("run_seconds", "pause_seconds")
         )
+    # Optional oil estimate (off unless enabled in the entry's options).
+    estimator = getattr(device, "oil_estimator", None)
+    if estimator is not None:
+        entities.extend(e for e in estimator.entities() if isinstance(e, NumberEntity))
+
     async_add_entities(entities)
 
 

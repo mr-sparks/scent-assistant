@@ -147,6 +147,19 @@ Home Assistant reads an Aroma-Link diffuser added over Bluetooth every 300 secon
 
 ---
 
+### Estimated oil (optional)
+
+For diffusers that don't report an oil level, the entry's options (**Settings → Devices & Services → Scent Assistant → Configure**) offer **Estimate the remaining oil**, with the bottle capacity, the consumption while spraying (mL/h) and a low-oil threshold. Switched on, it adds:
+
+| Entity | Type | Description |
+|--------|------|-------------|
+| Estimated oil remaining | Sensor | Calculated volume in mL; the attribute `not_counting_because` says why it is standing still (off, schedule disabled, schedule not read…) |
+| Estimated oil volume | Number | Correct the estimate by hand |
+| Reset estimated oil | Button | Set the estimate to the bottle capacity after a refill |
+| Estimated oil low | Binary sensor | On below the threshold |
+
+It is a calculation, not a measurement: time the diffuser is on inside its schedule window, times its work/pause ratio, times the consumption you entered. Changes made on the unit or in its app are only seen once Home Assistant reads them, and time while Home Assistant is not running is not counted. Offered for Aroma-Link, Aroma Buddy (Tuya), Scent Marketing and Aromely; not for Scent Tech, AI-Diffuser, AFT Aroma, Scentiment and Aromasound. Based on #75 by @rwalker777.
+
 ## &#x1F3AE; Entities
 
 The set of entities depends on which device family is connected.

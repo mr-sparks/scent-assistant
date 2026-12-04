@@ -103,6 +103,11 @@ async def async_setup_entry(
         entities.append(DiffuserOilCapacitySensor(device, entry))
         entities.append(DiffuserOilConsumptionSensor(device, entry))
 
+    # Optional oil estimate (off unless enabled in the entry's options).
+    estimator = getattr(device, "oil_estimator", None)
+    if estimator is not None:
+        entities.extend(e for e in estimator.entities() if isinstance(e, SensorEntity))
+
     async_add_entities(entities)
 
 
