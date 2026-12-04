@@ -546,6 +546,12 @@ class ScentDiffuserDevice:
 
     def _notify_state_changed(self) -> None:
         for cb in list(self._state_callbacks):
+            # An entity disabled in the UI keeps its listener until the
+            # entry reloads; HA logs an integration bug if it writes its
+            # state in that time (#69).
+            registry_entry = getattr(getattr(cb, "__self__", None), "registry_entry", None)
+            if registry_entry is not None and registry_entry.disabled_by:
+                continue
             try:
                 cb()
             except Exception:
