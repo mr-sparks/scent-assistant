@@ -1,0 +1,12 @@
+pytest-homeassistant-custom-component
+# What Home Assistant's bluetooth integration imports (versions follow the
+# Home Assistant release the line above installs).
+bleak
+bleak-retry-connector
+bluetooth-adapters
+bluetooth-auto-recovery
+bluetooth-data-tools
+dbus-fast
+habluetooth
+aiousbwatcher
+pyserial

@@ -36,3 +36,21 @@ The ACK/table timeout is shortened for tests; event waits and the existing
 post-write settle delay are real asyncio operations. These tests do not prove
 HA service dispatch, translations, BLE/proxy behavior, firmware timing or a
 physical device write. No live credentials, logs or captures are used.
+
+## Home Assistant tests (`tests/ha/`)
+
+The tests above load single modules against stubs. `tests/ha/` runs the
+whole integration inside a real Home Assistant core with Bluetooth mocked:
+every device family is set up, diagnosed and unloaded, the options flow and
+the oil estimate are driven through the UI flow, Bluetooth discovery is
+exercised, and captured frames are fed to the entities. No Bluetooth
+hardware and no network are used.
+
+They need Home Assistant itself, so they are not part of the `unittest`
+run. With Python 3.13:
+
+```sh
+uv venv --python 3.13 .venv-ha
+uv pip install --python .venv-ha/bin/python -r tests/ha/requirements.txt
+.venv-ha/bin/python -m pytest -c tests/ha/pytest.ini tests/ha -q
+```
