@@ -99,7 +99,7 @@ AROMELY_DIR_NOTIFY = 0x11   # device -> app
 AROMELY_TYPE_READ = 0x00    # read request (no length/payload follows)
 AROMELY_TYPE_DATA = 0x05    # data write / response (length + payload follow)
 # Registers
-AROMELY_REG_TIME = 0x00         # time sync: 20 HH MM SS (BCD)
+AROMELY_REG_TIME = 0x00         # time sync: <day flag> HH MM SS (binary)
 AROMELY_REG_SCHED_WRITE = 0x01  # write schedule slot 1
 AROMELY_REG_FAN = 0x06          # fan mode (0=off, 1=low, 2=full)
 AROMELY_REG_SESSION = 0x07      # session start (07 05 01 01)

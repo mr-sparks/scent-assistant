@@ -912,13 +912,21 @@ class AromelyAroMaxProtocol(BleProtocol):
         return self._frame(AROMELY_REG_SESSION, bytes([0x01]))
 
     def build_time_sync(self, now: datetime | None = None) -> bytes:
-        """Time sync: `00 05 04 20 HH MM SS` with HH/MM/SS in BCD."""
+        """Time sync: `00 05 04 <day flag> HH MM SS`, plain binary.
+
+        The day flag is one bit per weekday, Monday = 0x01 up to Sunday
+        = 0x40. Both app captures in #4 were taken on a Saturday
+        (`20 13 23 20` = 19:35:32, `20 14 14 00` = 20:20:00, matching the
+        capture file times), and a Sunday trace in #79 reads
+        `40 0E 1F 32` = 14:31:50. Earlier versions took the leading 0x20
+        for a constant and the rest for BCD, which set the unit's clock
+        to Saturday and to the wrong time of day.
+        """
         if now is None:
             now = datetime.now()
-        bcd = lambda v: (((v // 10) << 4) | (v % 10)) & 0xFF
         return self._frame(
             AROMELY_REG_TIME,
-            bytes([0x20, bcd(now.hour), bcd(now.minute), bcd(now.second)]),
+            bytes([1 << now.weekday(), now.hour, now.minute, now.second]),
         )
 
     def build_read_queries(self) -> list[bytes]:
