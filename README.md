@@ -63,7 +63,7 @@ Most waterless cold-air nebulizing scent/aroma diffusers that use the **Aroma-Li
 
 Diffusers whose Bluetooth name has the form `<name>.<code>.<suffix>`, with a code from `A0` to `A8` (for example `Kitchen.A5.WIFI`), are discovered automatically when they advertise the Aroma-Link VER data, and are marked ✓ in the Bluetooth scan otherwise.
 
-**New in 1.2.3:** diffusers that advertise as `Scent-…` and use the **ScentLab** or **Scent Tech** app (YooAI OEM — e.g. Magnifiscent ZenPlug / Grasse Aroma GAH-04P, `Scent-B501F`, AromaDiffusing Mini Pro, unbranded `Scent-BG101W`). Power, all five schedules and time sync are implemented from protocol work by the community and confirmed on a `Scent-B501F` and a Mini Pro; reports from other models are welcome.
+**New in 1.2.3:** diffusers that advertise as `Scent-…` and use the **ScentLab** or **Scent Tech** app (YooAI OEM — e.g. Magnifiscent ZenPlug / Grasse Aroma GAH-04P, `Scent-B501F`, AromaDiffusing Mini Pro, unbranded `Scent-BG101W`). Power, all five schedules and time sync are implemented from protocol work by the community and confirmed on a `Scent-B501F`, a Mini Pro and a ZenPlug / GAH-04P (power); reports from other models are welcome.
 
 **Bigben Aromasound** ultrasonic diffusers (the **Aromasound** app): mist on/off and intensity, the lamp (RGB colour or warm white, with brightness) and time sync; plus the shut-off timer and continuous/intermittent mode on the models whose app screen has them. Confirmed on a **Lilywood** (`Lilywood-ble`); the other models the app drives are matched by their BLE name and use its per-model settings, but are untested:
 
