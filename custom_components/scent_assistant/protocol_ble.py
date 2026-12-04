@@ -1649,6 +1649,18 @@ class ScentMarketingAkProtocol(BleProtocol):
             # state. So on V3 we only trust the ONOFF + LOCK bits and
             # leave fan/lamp to the authoritative 4A schedule frame.
             is_v3_frame = len(data) >= 3
+            if is_v3_frame and self._cy_variant:
+                # CY firmware: `4D <power> FF`. The mask byte is always
+                # FF, the byte before it is the power state (A305M, #69:
+                # `2D 28` -> `4D 00 FF`, `2D 29` -> `4D 01 FF`). Nothing
+                # in this frame says anything about the lock, so leave it
+                # alone; a lock bit taken from FF also ended up in every
+                # power command as `2D 29` instead of the app's `2D 09`.
+                power = data[1] != 0
+                self._ctrl_bits[SM_AK_CTRL_BIT_ONOFF] = power
+                result["power"] = power
+                result["phase"] = "idle" if power else "off"
+                return result
             mask = data[2] & 0xFF if is_v3_frame else data[1] & 0xFF
             self._ctrl_bits[SM_AK_CTRL_BIT_ONOFF] = bool(mask & (1 << SM_AK_CTRL_BIT_ONOFF))
             self._ctrl_bits[SM_AK_CTRL_BIT_LOCK] = bool(mask & (1 << SM_AK_CTRL_BIT_LOCK))
@@ -1816,9 +1828,15 @@ class ScentMarketingAkProtocol(BleProtocol):
                 # ID when genuinely live, 0 otherwise); data[6] = EE, whose
                 # bit1 (0x02) carries enabled. @Mins95's V3 uses 0x03/0x01,
                 # christiandion's Flair 0x07/0x05 — same bit1 meaning.
+                # CY firmware fills data[4] only while the slot is
+                # running right now (unit on and inside its window), so
+                # there the enable bit alone decides; otherwise Program
+                # reads "off" whenever the unit is off or idle (#69).
                 active_slot = data[4] != 0
                 ee_enabled = bool(data[6] & 0x02)
-                result["schedule_enabled"] = active_slot and ee_enabled
+                result["schedule_enabled"] = ee_enabled and (
+                    active_slot or self._cy_variant
+                )
 
         elif op == SM_AK_RESP_DEVICE_NAME_V3 and len(data) >= 2:
             # V3 reply to C6: `42 <utf8 name bytes…>`. Name is variable
