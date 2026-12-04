@@ -3518,9 +3518,13 @@ class AftAromaProtocol(BleProtocol):
     def managed_slot(self) -> int | None:
         return self._managed_slot
 
-    def choose_managed_slot(self) -> int:
-        """Fix the managed slot if it isn't yet: first enabled, else 1."""
-        if self._managed_slot is None:
+    def choose_managed_slot(self) -> int | None:
+        """Fix the managed slot from a complete read: first enabled, else 1.
+
+        Stays None until all slots have been read. Picking slot 1 blind
+        would switch it on next to a slot the unit is already running.
+        """
+        if self._managed_slot is None and len(self._slots) >= AFT_SLOT_COUNT:
             enabled = sorted(i for i, sl in self._slots.items() if sl["enabled"])
             self._managed_slot = enabled[0] if enabled else 1
         return self._managed_slot
@@ -3580,6 +3584,8 @@ class AftAromaProtocol(BleProtocol):
         s_h, s_m = slot.start_hour, slot.start_minute
         if s_h == 0 and s_m == 0:
             s_m = 1
+        if self.choose_managed_slot() is None:
+            raise ValueError("AFT Aroma: schedule slots not read yet")
         step = AFT_DURATION_STEP
         work = max(1, min(255, round(int(slot.work_seconds) / step)))
         pause = max(1, min(255, round(int(slot.pause_seconds) / step)))
@@ -3877,8 +3883,8 @@ def classify_gatt(characteristics: dict[str, set[str]]) -> DeviceType | None:
         return DeviceType.SCENT_MARKETING_GW
     if has(SCENTIMENT_CHAR_NOTIFY_UUID, {"notify"}) and has(SCENTIMENT_CHAR_WRITE_UUID, _WRITABLE):
         return DeviceType.SCENTIMENT
-    # AFT Aroma: FFF4 notify + FFF3 write (Aroma-Link's FFF1/FFF2 absent,
-    # so it was matched above first if both layouts were present).
-    if has(AFT_CHAR_NOTIFY_UUID, {"notify"}) and has(AFT_CHAR_WRITE_UUID, _WRITABLE):
-        return DeviceType.AFT_AROMA
+    # AFT Aroma (FFF3 write / FFF4 notify) is left out on purpose: that is
+    # the stock TI SimpleBLEPeripheral layout many unrelated modules ship,
+    # and a match would send them PIN frames. Real units are recognised by
+    # their B717..BA17 advertisement.
     return None

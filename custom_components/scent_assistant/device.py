@@ -2075,14 +2075,25 @@ class ScentDiffuserDevice:
                 )
                 cmd = self._protocol.build_schedule(slot, weekday_mask=weekday_mask)
             elif isinstance(self._protocol, AftAromaProtocol):
-                newly_chosen = self._protocol.managed_slot is None
+                # The slot HA manages is only fixed (and saved in the config
+                # entry) from a complete read of all four slots. If that
+                # hasn't happened, the connect reads them; without it the
+                # edit is refused rather than aimed at slot 1 blind.
+                if self._protocol.managed_slot is None:
+                    if await self._ble_connect():
+                        await self._ble_send(self._protocol.build_schedule_query())
+                        await asyncio.sleep(0.6)
+                    if self._protocol.managed_slot is None:
+                        raise HomeAssistantError(
+                            f"{self._ble_name}: the schedule slots haven't been read "
+                            "yet, so the edit wasn't written. Try again once the "
+                            "unit is in range" + self._last_seen_hint()
+                        )
                 slot = ScheduleSlot(
                     start_hour=s_h, start_minute=s_m, end_hour=e_h, end_minute=e_m,
                     enabled=enabled, work_seconds=work, pause_seconds=pause,
                 )
                 cmd = self._protocol.build_schedule(slot, weekday_mask=weekday_mask)
-                if newly_chosen and self.on_aft_slot_chosen is not None:
-                    self.on_aft_slot_chosen(self._protocol.managed_slot)
 
             elif isinstance(self._protocol, AiDiffuserProtocol):
                 # The set_schedule service: every field of the slot is given
