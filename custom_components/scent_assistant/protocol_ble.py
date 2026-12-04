@@ -664,6 +664,23 @@ class AromaLinkBleProtocol(BleProtocol):
             # Trailer bytes inside the payload — not the end yet.
         return None
 
+    def parse_framed_status_power(self, data: bytes) -> bool | None:
+        """Read the canonical power byte of a checksum-valid all-work frame.
+
+        Use a separate parser for a timed-stop observation to exclude earlier
+        partial frames. A query response or a status notification is device
+        evidence; acknowledgments, bare payloads and phase alone are not.
+        """
+        frame = self._feed(data)
+        if not frame or frame[:3] != AL_HEADER or frame[-3:] != AL_TRAILER:
+            return None
+        payload = frame[4:-3]
+        if len(payload) < 13 or payload[0] not in (AL_CMD_QUERY, AL_CMD_STATUS):
+            return None
+        if payload[1] != AL_SUB_ALL_WORK_INFO or payload[11] not in (0, 1):
+            return None
+        return bool(payload[11])
+
     def reset_rx(self) -> None:
         """Drop a partial frame left from the previous link."""
         self._rx_buffer.clear()
@@ -722,7 +739,7 @@ class AromaLinkBleProtocol(BleProtocol):
                 except ValueError:
                     # An impossible date counts as drift; a new object each read.
                     result["device_clock"] = datetime(1, 1, 1)
-            if len(payload) >= 13:
+            if len(payload) >= 13 and payload[11] in (0, 1):
                 result["power"] = payload[11] == 0x01
                 result["phase"] = self._phase_from_status(payload[12], result["power"])
             if len(payload) >= 17:
@@ -775,7 +792,7 @@ class AromaLinkBleProtocol(BleProtocol):
             return result
 
         if cmd == AL_CMD_STATUS:
-            if sub == AL_SUB_POWER and len(payload) >= 3:
+            if sub == AL_SUB_POWER and len(payload) >= 3 and payload[2] in (0, 1):
                 result["power"] = payload[2] == 0x01
                 if not result["power"]:
                     result["phase"] = "off"
