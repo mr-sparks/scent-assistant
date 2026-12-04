@@ -37,6 +37,19 @@ post-write settle delay are real asyncio operations. These tests do not prove
 HA service dispatch, translations, BLE/proxy behavior, firmware timing or a
 physical device write. No live credentials, logs or captures are used.
 
+
+## Aroma-Link full-week comparison
+
+The same command checks the complete 35-slot schedule using synthetic,
+fragmented protocol reports. Verification compares the seven-day table byte
+for byte, including untouched records and the raw enable and level flags.
+An invalid checksum, incomplete or oversized table, or another register's
+report cannot confirm a match. The explicit Aroma-Link Bluetooth schedule action reads on a subscribed
+link, modifies only fields provided for the first slot on selected days,
+sends complete day records without default padding, and confirms the result
+with a separate fresh week query. Offline tests simulate these exchanges;
+they do not establish device timing or physical compatibility.
+
 ## Home Assistant tests (`tests/ha/`)
 
 The tests above load single modules against stubs. `tests/ha/` runs the

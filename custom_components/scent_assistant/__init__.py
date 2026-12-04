@@ -9,6 +9,7 @@ import voluptuous as vol
 from homeassistant.components import bluetooth
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, ServiceCall, callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.event import async_track_time_interval
 import homeassistant.helpers.config_validation as cv
@@ -328,6 +329,21 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                         "Schedule write skipped on %s: set_schedule not supported on this device",
                         dev.name,
                     )
+                    continue
+                if dev.supports_verified_week_schedule:
+                    if dev.radar_mode_active:
+                        raise HomeAssistantError(
+                            f"{dev.name}: schedule not written while radar mode is active"
+                        )
+                    changes = {
+                        key: given[key] for key in (
+                            "start_time", "end_time", "work_seconds", "pause_seconds", "enabled",
+                        ) if key in given
+                    }
+                    if not await dev.save_verified_aroma_week(weekday_mask, **changes):
+                        raise HomeAssistantError(
+                            f"{dev.name}: could not read the current full week; no schedule was written"
+                        )
                     continue
                 if dev.device_type != DeviceType.AROMA_LINK:
                     data = {**SET_SCHEDULE_DEFAULTS, **given}
