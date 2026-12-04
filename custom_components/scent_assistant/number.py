@@ -10,6 +10,8 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .capability_entity import add_when_present
+from homeassistant.exceptions import HomeAssistantError
+
 from .const import CONF_MOMENTARY_SECONDS, DOMAIN, DeviceType
 from .device import ScentDiffuserDevice
 from .timer_entity import TIMER_SLOTS, ScentTechTimerEntity, timer_slots_for
@@ -29,6 +31,10 @@ async def async_setup_entry(
 
     if device.device_type == DeviceType.SCENTIMENT:
         async_add_entities([ScentimentLevelNumber(device, entry)])
+        return
+    # Aromasound: a continuous ultrasonic mist, no work/pause cycle.
+    if device.device_type == DeviceType.AROMASOUND:
+        async_add_entities([AromasoundMistLevelNumber(device, entry)])
         return
     # Scent Tech has per-slot durations instead of one work/pause pair.
     if device.device_type == DeviceType.SCENT_TECH:
@@ -327,6 +333,24 @@ class ScentimentLevelNumber(NumberEntity):
 
     async def async_set_native_value(self, value: float) -> None:
         await self._device.set_level(int(value))
+
+
+class AromasoundMistLevelNumber(ScentimentLevelNumber):
+    """Mist intensity on the app's slider: 0-5, or 1-3 on Lampion/Kumo/Fuji/Lantao."""
+
+    _attr_name = "Mist intensity"
+    _attr_icon = "mdi:weather-fog"
+
+    def __init__(self, device: ScentDiffuserDevice, entry: ConfigEntry) -> None:
+        super().__init__(device, entry)
+        self._attr_unique_id = f"{device.unique_id}_mist_level"
+        model = device.aromasound_model
+        self._attr_native_min_value = model.level_min
+        self._attr_native_max_value = model.level_max
+
+    async def async_set_native_value(self, value: float) -> None:
+        if not await self._device.set_mist(level=int(value)):
+            raise HomeAssistantError(f"Couldn't set the mist intensity on {self._device.name}")
 
 
 class ScentTechTimerDuration(ScentTechTimerEntity, NumberEntity):

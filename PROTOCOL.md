@@ -371,6 +371,75 @@ The rate is written in the same frame; typing `3960` for 3.96 mL/h in the
 app's Oil Set makes the unit count ~11 mL off per spray and empty the
 counter within hours, so the integration flags rates above 50 mL/h.
 
+## Aromasound Protocol (Bigben, com.sjty.drone)
+
+Decoded from the official Android app **Aromasound** (package `com.sjty.drone`,
+classes `MainDevice`, its per-model subclasses and `SendData`). Confirmed on a
+Lilywood.
+
+### Advertisement and GATT
+
+- BLE names, matched exactly and case-insensitively like the app's scan filter:
+  see the model table below. The Lilywood speaker is a separate
+  classic-Bluetooth device called `Lilywood` (A2DP only).
+- Service `AE00`; commands written to `AE01`, replies and state notified on `AE02`.
+
+### Frame
+
+```
+AA <cmd> <data: 8 bytes, zero-padded> FF <crc8>
+```
+
+12 bytes. `crc8` is CRC-8/MAXIM (reflected poly `0x8C`, init `0`) over the 11
+preceding bytes. Replies start with `BB`, `DD`, `CC` or `EE` followed by the
+command byte.
+
+### Commands
+
+| Cmd | Function | Data | Reply |
+|---|---|---|---|
+| `F0` | Read light | — | `BB F0` |
+| `F1` | Colour lamp on/off | `01` / `00` | |
+| `F2` | Warm-white lamp on/off | `01` / `00` | |
+| `F3` | Lamp mode | `01` colour / `00` warm | |
+| `F4` | RGB | order per model, see below | |
+| `F5` | Colour brightness | `0`–`100` (Kumo app: `0`–`80`) | |
+| `F6` | Warm-white brightness | `20`–`255` | |
+| `F7` | Mist | `intensity(0–5) on timer mode` | `BB F7` |
+| `FB` | Read mist | — | `DD F7` |
+| `E0` | Set clock | `year(u16 BE) month day hour minute second` | |
+
+### Models
+
+| Model | Names | `F4` order | `F7` intensity | Timer / mode |
+|---|---|---|---|---|
+| Lilywood | `Lilywood-ble`, `Lily-ble`, `iAroma_ble` | `B R G` | `0`–`5` | ✓ |
+| Lampion | `Lampion-ble`, `Lampion_ble` | `B R G` | `1`/`3`/`5` | ✓ |
+| Kumo | `KUMO-ble` | `R G B` | `2`/`4`/`6` | always `00 00` |
+| Fuji | `FUJI-ble` | `R G B` | `2`/`4`/`6` | always `00 00` |
+| Lantao | `Lantao-BLE` | `G R B` | `2`/`4`/`6` | always `00 00` |
+| Symphoney | `Symphoney_ble` | `G R B` | `0`–`5` | ✓ |
+| Honey | `Honey`, `Honey_BLE`, `Honey-BLE` | `G R B` | `0`–`5` | ✓ |
+
+The `BB F0` light reply uses `B R G` on every model. On Kumo and Fuji, byte
+`[2]` can also be `2`–`4` (light effects) and `[9]` is a music-sync flag.
+
+Mist timer: `0` constant, `1` 30 min, `2` 1 h, `3` 2 h, `4` 3 h. Mode: `00`
+continuous, `01` intermittent (15 s on / off). The app also has mist schedules
+(`F8`–`FA`), alarms (`FC`–`FF`) and a volume command (`E3`/`E4`); these are not
+used by the integration.
+
+### Notifications
+
+| Header | Meaning | Bytes |
+|---|---|---|
+| `BB F0` | Light | `[2]` colour mode, `[3]` on, `[4]` B, `[5]` R, `[6]` G, `[7]` colour brightness, `[8]` warm brightness |
+| `BB FB`, `DD F7` | Mist | `[2]` intensity, `[3]` on, `[4]` timer, `[5]` intermittent |
+| `DD F5` | Mist toggled on the unit | `00` off, `01` continuous, `02` intermittent |
+| `DD F6` | Mist timer | `[2]` timer |
+
+---
+
 ## Building Packets (Python)
 
 ```python

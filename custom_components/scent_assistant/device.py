@@ -54,6 +54,7 @@ from .protocol_ble import (
     AromelyAroMaxProtocol,
     ScentTechProtocol,
     AiDiffuserProtocol,
+    AromasoundProtocol,
     get_protocol,
     detect_device_type,
 )
@@ -167,7 +168,9 @@ class ScentDiffuserDevice:
         # devices with PID 98 use the Tuya-DP hex parser.
         mac = (ble_address or "").replace(":", "")
         pid = self._sm_metadata.get("pid") if self._sm_metadata else None
-        self._protocol: BleProtocol = get_protocol(self._device_type, mac=mac, pid=pid)
+        self._protocol: BleProtocol = get_protocol(
+            self._device_type, mac=mac, pid=pid, name=ble_name,
+        )
 
         # Cloud
         self._cloud: AromaLinkCloudClient | None = cloud_client
@@ -325,8 +328,11 @@ class ScentDiffuserDevice:
             DeviceType.AROMELY_ARO_MAX: "Aromely Aro Max",
             DeviceType.SCENT_TECH: "Scent Tech / ScentLab",
             DeviceType.AI_DIFFUSER: "AI-Diffuser",
+            DeviceType.AROMASOUND: "Aromasound Lilywood",
         }
         base = mapping.get(self._device_type, self._device_type.value)
+        if isinstance(self._protocol, AromasoundProtocol):
+            return f"Aromasound {self._protocol.model.name}"
         if self._device_type == DeviceType.AROMA_LINK and self._state.model_code:
             base = f"{base} {self._state.model_code}"
         # Append the PID when known — different OEMs share the same family
@@ -445,6 +451,12 @@ class ScentDiffuserDevice:
         if isinstance(proto, ScentMarketingAkProtocol):
             return proto.is_cy_variant
         return None
+
+    @property
+    def aromasound_model(self):
+        """The AromasoundModel profile (None on other families)."""
+        proto = self._protocol
+        return proto.model if isinstance(proto, AromasoundProtocol) else None
 
     @property
     def ai_diffuser_schedule(self) -> dict | None:
@@ -1247,6 +1259,14 @@ class ScentDiffuserDevice:
         if "device_code" in updates:
             self._state.device_code = updates["device_code"]
             changed = True
+        # Aromasound mist / light fields
+        for _field in (
+            "mist_timer", "mist_intermittent", "light_color_mode",
+            "color_brightness", "warm_brightness",
+        ):
+            if _field in updates:
+                setattr(self._state, _field, updates[_field])
+                changed = True
         if "week_slots" in updates:
             self._state.week_slots = updates["week_slots"]
             day = updates["week_slots"][datetime.now().weekday()]
@@ -1615,6 +1635,106 @@ class ScentDiffuserDevice:
             self._notify_state_changed()
             return True
         return False
+
+    async def _aromasound_send(self, frames: list[bytes]) -> bool:
+        """Send several Aromasound frames on one link, then let replies land.
+
+        `_ble_execute` waits a second after every write; the light needs up
+        to four frames per change, so they go out back to back here.
+        """
+        if not await self._ble_connect():
+            raise HomeAssistantError(
+                f"Could not reach {self._ble_name} over Bluetooth" + self._last_seen_hint()
+            )
+        try:
+            for frame in frames:
+                await self._ble_send(frame)
+                await asyncio.sleep(0.15)
+        except (BleakError, asyncio.TimeoutError, OSError) as err:
+            _LOGGER.warning("BLE write failed on %s: %s", self._ble_name, err)
+            self._ble_last_failure_ts = asyncio.get_event_loop().time()
+            async with self._ble_lock:
+                await self._teardown_ble_client(reason="write-failure")
+            return False
+        await asyncio.sleep(0.5)
+        return True
+
+    async def set_mist(
+        self,
+        *,
+        level: int | None = None,
+        timer: int | None = None,
+        intermittent: bool | None = None,
+    ) -> bool:
+        """Change Aromasound mist intensity, shut-off timer or mode.
+
+        F7 carries every mist field, so the others keep their last known
+        values (on/off included); the state query after it reads back what
+        the unit applied.
+        """
+        proto = self._protocol
+        if not isinstance(proto, AromasoundProtocol) or not self._ble_address:
+            return False
+        frame = proto.build_mist(level=level, timer=timer, intermittent=intermittent)
+        if not await self._aromasound_send([frame, proto.build_query()]):
+            return False
+        if level is not None:
+            self._state.level = proto.mist_level
+        if timer is not None:
+            self._state.mist_timer = proto.mist_timer
+        if intermittent is not None:
+            self._state.mist_intermittent = proto.mist_intermittent
+        self._notify_state_changed()
+        return True
+
+    async def set_aromasound_light(
+        self,
+        on: bool,
+        *,
+        color_mode: bool | None = None,
+        rgb: tuple[int, int, int] | None = None,
+        brightness: int | None = None,
+    ) -> bool:
+        """Drive the Aromasound lamp (colour or warm white).
+
+        `brightness` is 0-255 (HA scale): F5 takes 0-100 (Kumo 0-80) in
+        colour mode, F6 takes 20-255 in warm-white mode. Off switches both lamps off,
+        since which one is lit is only known after a read.
+        """
+        proto = self._protocol
+        if not isinstance(proto, AromasoundProtocol) or not self._ble_address:
+            return False
+        state = self._state
+        if not on:
+            frames = [proto.build_color_light(False), proto.build_warm_light(False)]
+        else:
+            if color_mode is None:
+                color_mode = state.light_color_mode if state.light_color_mode is not None else True
+            frames = []
+            if color_mode != state.light_color_mode:
+                frames.append(proto.build_light_mode(color_mode))
+            if color_mode:
+                if rgb is not None:
+                    frames.append(proto.build_rgb(*rgb))
+                if brightness is not None:
+                    top = proto.model.color_brightness_max
+                    frames.append(proto.build_color_brightness(max(1, round(brightness * top / 255))))
+                frames.append(proto.build_color_light(True))
+            else:
+                if brightness is not None:
+                    frames.append(proto.build_warm_brightness(brightness))
+                frames.append(proto.build_warm_light(True))
+        frames.append(proto.build_light_query())
+        if not await self._aromasound_send(frames):
+            return False
+        # Optimistic until the BB F0 read-back lands.
+        state.rgb_on = on
+        if on:
+            state.light_color_mode = color_mode
+            if rgb is not None:
+                state.rgb_color = tuple(rgb)
+        self._notify_state_changed()
+        return True
 
     async def set_schedule_mode(self, custom: bool) -> bool:
         """Explicitly select the AK V3 schedule mode (Custom vs Level).
@@ -2379,6 +2499,10 @@ class ScentDiffuserDevice:
                         if not full:
                             return
                         await asyncio.sleep(1.0)
+                    light_query = getattr(self._protocol, "build_light_query", None)
+                    if light_query is not None:
+                        await self._ble_send(light_query())
+                        await asyncio.sleep(0.5)
                     # Replies on a link without notifications are lost.
                     if self._ble_notify_subscribed:
                         self._ble_full_refresh_ts = started

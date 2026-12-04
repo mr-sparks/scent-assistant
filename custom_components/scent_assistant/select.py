@@ -10,7 +10,9 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .capability_entity import add_when_present
-from .const import DOMAIN, SCENT_TECH_WEEKDAY_ANY, DeviceType
+from homeassistant.exceptions import HomeAssistantError
+
+from .const import AROMASOUND_MIST_TIMERS, DOMAIN, SCENT_TECH_WEEKDAY_ANY, DeviceType
 from .device import ScentDiffuserDevice
 from .timer_entity import TIMER_SLOTS, ScentTechTimerEntity, timer_slots_for
 
@@ -67,6 +69,10 @@ async def async_setup_entry(
         entities.extend(
             ScentTechTimerDays(device, slot) for slot in timer_slots_for(device)
         )
+    # Kumo, Fuji and Lantao have no timer or intermittent mode in the app.
+    if device.device_type == DeviceType.AROMASOUND and device.aromasound_model.has_timer:
+        entities.append(AromasoundMistTimerSelect(device, entry))
+        entities.append(AromasoundMistModeSelect(device, entry))
     if device.device_type == DeviceType.AROMA_LINK:
         add_when_present(
             hass, entry, device, async_add_entities,
@@ -175,3 +181,70 @@ class ScentTechTimerDays(ScentTechTimerEntity, SelectEntity):
         # Bit 7 is the apps' "at least one day selected" marker.
         weekdays = mask | (SCENT_TECH_WEEKDAY_ANY if mask else 0)
         await self._async_set_timer_fields(weekdays=weekdays)
+
+
+class _AromasoundSelect(SelectEntity):
+    """Base for the Aromasound mist selects."""
+
+    _attr_has_entity_name = True
+
+    def __init__(self, device: ScentDiffuserDevice, entry: ConfigEntry, key: str) -> None:
+        self._device = device
+        self._attr_unique_id = f"{device.unique_id}_{key}"
+        self._attr_device_info = device.device_info
+        device.register_state_callback(self._on_state_update)
+
+    def _on_state_update(self) -> None:
+        if self.hass is None:
+            return
+        self.async_write_ha_state()
+
+    @property
+    def available(self) -> bool:
+        return self._device.available
+
+
+class AromasoundMistTimerSelect(_AromasoundSelect):
+    """Mist shut-off timer (F7 timer byte)."""
+
+    _attr_name = "Mist timer"
+    _attr_icon = "mdi:timer-outline"
+    _attr_options = list(AROMASOUND_MIST_TIMERS.values())
+
+    def __init__(self, device: ScentDiffuserDevice, entry: ConfigEntry) -> None:
+        super().__init__(device, entry, "mist_timer")
+
+    @property
+    def current_option(self) -> str | None:
+        return AROMASOUND_MIST_TIMERS.get(self._device.state.mist_timer)
+
+    async def async_select_option(self, option: str) -> None:
+        index = next(i for i, name in AROMASOUND_MIST_TIMERS.items() if name == option)
+        if not await self._device.set_mist(timer=index):
+            raise HomeAssistantError(f"Couldn't set the mist timer on {self._device.name}")
+
+
+AROMASOUND_MODE_CONTINUOUS = "continuous"
+AROMASOUND_MODE_INTERMITTENT = "intermittent"
+
+
+class AromasoundMistModeSelect(_AromasoundSelect):
+    """Continuous or intermittent (15 s on / off) mist."""
+
+    _attr_name = "Mist mode"
+    _attr_icon = "mdi:sine-wave"
+    _attr_options = [AROMASOUND_MODE_CONTINUOUS, AROMASOUND_MODE_INTERMITTENT]
+
+    def __init__(self, device: ScentDiffuserDevice, entry: ConfigEntry) -> None:
+        super().__init__(device, entry, "mist_mode")
+
+    @property
+    def current_option(self) -> str | None:
+        value = self._device.state.mist_intermittent
+        if value is None:
+            return None
+        return AROMASOUND_MODE_INTERMITTENT if value else AROMASOUND_MODE_CONTINUOUS
+
+    async def async_select_option(self, option: str) -> None:
+        if not await self._device.set_mist(intermittent=option == AROMASOUND_MODE_INTERMITTENT):
+            raise HomeAssistantError(f"Couldn't set the mist mode on {self._device.name}")

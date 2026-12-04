@@ -79,7 +79,7 @@ SET_SCHEDULE_DEFAULTS = {
     "enabled": True,
 }
 
-SET_SCHEDULE_UNSUPPORTED = {DeviceType.SCENT_TECH, DeviceType.SCENTIMENT}
+SET_SCHEDULE_UNSUPPORTED = {DeviceType.SCENT_TECH, DeviceType.SCENTIMENT, DeviceType.AROMASOUND}
 
 
 def _refresh_interval(entry: ConfigEntry) -> int:
