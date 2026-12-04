@@ -82,6 +82,7 @@ AL_CLOCK_DRIFT_SECONDS = 120
 # reports its durations is taken as not reporting them. Its schedule
 # edits then use the values held in HA, as before the read gate.
 AL_WEEK_QUERY_MAX_ATTEMPTS = 3
+AL_WEEK_REPLY_TIMEOUT = 4.0
 # Default run time for the momentary "Diffuse Now" button. Adjustable
 # per device via the Momentary Duration number entity and persisted
 # locally in the config entry options.
@@ -240,6 +241,9 @@ class ScentDiffuserDevice:
         self._silent_state_reads = 0
         self._initial_retry_ts: float | None = None
         self._week_query_attempts = 0
+        self._al_week_lock = asyncio.Lock()
+        self._al_week_waiter: asyncio.Future | None = None
+        self._al_week_pending_client = None
         # The unit answered neither 52 06 nor 52 15 (see AL_WEEK_QUERY_MAX_ATTEMPTS).
         self._durations_unreported = False
         # Configured durations read from the device since the entry loaded.
@@ -687,8 +691,18 @@ class ScentDiffuserDevice:
                 # whether the subscription took, so the disconnect path
                 # can call stop_notify before tearing the link down.
                 try:
-                    await self._ble_client.start_notify(
-                        self._protocol.notify_char_uuid, self._on_ble_notification
+                    client = self._ble_client
+
+                    def on_notification(sender, data):
+                        # Late callbacks from a replaced connection are not a
+                        # response on the new connection.
+                        if self._ble_client is client:
+                            self._on_ble_notification(sender, data)
+
+                    await client.start_notify(
+                        self._protocol.notify_char_uuid,
+                        on_notification if isinstance(self._protocol, AromaLinkBleProtocol)
+                        else self._on_ble_notification,
                     )
                     self._ble_notify_subscribed = True
                 except Exception as err:
@@ -1208,6 +1222,15 @@ class ScentDiffuserDevice:
                 self._ai_oil_rate_check(updates["oil_consumption_mlh"])
             if "oil_current_ml" in updates:
                 self._ai_oil_guard(updates)
+        if (
+            "week_schedule_bytes" in updates
+            and self._al_week_pending_client is self._ble_client
+            and self._ble_client is not None
+        ):
+            self._al_week_pending_client = None
+            waiter = self._al_week_waiter
+            if waiter is not None and not waiter.done():
+                waiter.set_result(updates)
         if "nack" in updates:
             self._ble_nack_seq += 1
             self._ble_nacks[updates["nack"]] = self._ble_nack_seq
@@ -2033,6 +2056,109 @@ class ScentDiffuserDevice:
         self._notify_state_changed()
         return False
 
+    @property
+    def supports_verified_week_schedule(self) -> bool:
+        return bool(self._ble_address and isinstance(self._protocol, AromaLinkBleProtocol))
+
+    async def _read_aroma_week(self, timeout: float) -> dict | None:
+        """Read exactly one framed week on the subscribed current connection."""
+        client = self._ble_client
+        if client is None or not self._ble_notify_subscribed:
+            return None
+        # 52 15 has no request ID. Never send a second query on a session
+        # where a prior report could still be on its way.
+        if self._al_week_pending_client is client:
+            return None
+        waiter = asyncio.get_running_loop().create_future()
+        self._al_week_waiter = waiter
+        self._al_week_pending_client = client
+        try:
+            async with asyncio.timeout(timeout):
+                if not await self._ble_send(self._protocol.build_week_schedule_query()):
+                    return None
+                report = await waiter
+                return report if self._ble_client is client and client.is_connected else None
+        except TimeoutError:
+            return None
+        finally:
+            self._al_week_waiter = None
+            if not waiter.done():
+                waiter.cancel()
+
+    async def save_verified_aroma_week(
+        self, weekday_mask: int, *,
+        start_time: tuple[int, int] | None = None,
+        end_time: tuple[int, int] | None = None,
+        work_seconds: int | None = None, pause_seconds: int | None = None,
+        enabled: bool | None = None,
+    ) -> bool:
+        """Change the first slot of selected days, and verify the entire week."""
+        if not self.supports_verified_week_schedule or not 0 < weekday_mask <= 0x7F:
+            raise HomeAssistantError("Verified Aroma-Link schedule requires Bluetooth and at least one day")
+        if all(value is None for value in (start_time, end_time, work_seconds, pause_seconds, enabled)):
+            return True
+        async with self._al_week_lock:
+            if (
+                self._ble_client is not None
+                and self._al_week_pending_client is self._ble_client
+            ):
+                async with self._ble_lock:
+                    await self._teardown_ble_client(reason="stale-week-query")
+            try:
+                if not await self._ble_connect():
+                    return False
+                baseline = await self._read_aroma_week(AL_WEEK_REPLY_TIMEOUT)
+            except (BleakError, OSError):
+                return False
+            if baseline is None:
+                return False
+            expected = bytearray(baseline["week_schedule_bytes"])
+            weekdays_by_records: dict[bytes, int] = {}
+            for day in range(7):
+                day_mask = 1 << day
+                if not weekday_mask & day_mask:
+                    continue
+                offset = day * 45
+                before = bytes(expected[offset:offset + 45])
+                if start_time is not None:
+                    expected[offset:offset + 2] = bytes(start_time)
+                if end_time is not None:
+                    expected[offset + 2:offset + 4] = bytes(end_time)
+                if expected[offset:offset + 2] > expected[offset + 2:offset + 4]:
+                    raise HomeAssistantError(f"{self._ble_name}: start time is after end time for a selected day")
+                if enabled is not None:
+                    expected[offset + 4] = (expected[offset + 4] & 0xF0) | int(enabled)
+                if work_seconds is not None:
+                    expected[offset + 5:offset + 7] = work_seconds.to_bytes(2, "big")
+                if pause_seconds is not None:
+                    expected[offset + 7:offset + 9] = pause_seconds.to_bytes(2, "big")
+                after = bytes(expected[offset:offset + 45])
+                if before != after:
+                    weekdays_by_records[after] = weekdays_by_records.get(after, 0) | day_mask
+            if not weekdays_by_records:
+                return True
+
+            client = self._ble_client
+            try:
+                for records, mask in weekdays_by_records.items():
+                    frame = self._protocol.build_raw_day_schedule(mask, records)
+                    if self._ble_client is not client or not client.is_connected:
+                        break
+                    if not await self._ble_execute(frame) or self._ble_client is not client:
+                        break
+                else:
+                    report = await self._read_aroma_week(AL_WEEK_REPLY_TIMEOUT)
+                    if report is not None and self._protocol.week_schedule_matches(report, bytes(expected)):
+                        return True
+            except (BleakError, OSError):
+                pass
+            # Some writes may already have landed. Never claim the old week
+            # was restored, or retry a mutation without a new baseline.
+            raise HomeAssistantError(
+                f"{self._ble_name}: schedule may have changed, but full-week verification failed. "
+                "Read back the schedule before retrying."
+            )
+
     async def set_schedule(
         self,
         weekday_mask: int,
@@ -2045,6 +2171,12 @@ class ScentDiffuserDevice:
         enabled: bool | None = None,
     ) -> bool:
         """Set a full schedule on the device."""
+        if self.supports_verified_week_schedule:
+            return await self.save_verified_aroma_week(
+                weekday_mask, start_time=(start_hour, start_minute),
+                end_time=(end_hour, end_minute), work_seconds=work_seconds,
+                pause_seconds=pause_seconds, enabled=enabled,
+            )
         kept = {
             field: getattr(self._state, field) for field in (
                 "start_hour", "start_minute", "end_hour", "end_minute",
@@ -2230,9 +2362,15 @@ class ScentDiffuserDevice:
                     return True
                 return False
 
-            if cmd and await self._ble_execute(cmd):
-                self._notify_state_changed()
-                return True
+            if cmd:
+                if self.supports_verified_week_schedule:
+                    async with self._al_week_lock:
+                        sent = await self._ble_execute(cmd)
+                else:
+                    sent = await self._ble_execute(cmd)
+                if sent:
+                    self._notify_state_changed()
+                    return True
 
         # Cloud fallback
         if self.supports_cloud and self._cloud:
@@ -2718,6 +2856,12 @@ class ScentDiffuserDevice:
 
     async def refresh_state(self, *, timed: bool = False) -> None:
         """Refresh device state."""
+        if self.supports_verified_week_schedule:
+            async with self._al_week_lock:
+                return await self._refresh_state(timed=timed)
+        return await self._refresh_state(timed=timed)
+
+    async def _refresh_state(self, *, timed: bool = False) -> None:
         if self._ble_address:
             started = asyncio.get_event_loop().time()
             last_full = self._ble_full_refresh_ts
@@ -2799,11 +2943,11 @@ class ScentDiffuserDevice:
                         week_query is not None
                         and not self._schedule_durations_read
                         and not self._durations_unreported
+                        and self._al_week_pending_client is not self._ble_client
                     ):
                         if self._week_query_attempts < AL_WEEK_QUERY_MAX_ATTEMPTS:
                             self._week_query_attempts += 1
-                            if await self._ble_send(week_query()):
-                                await asyncio.sleep(0.3)
+                            await self._read_aroma_week(0.3)
                         else:
                             self._durations_unreported = True
                             _LOGGER.warning(

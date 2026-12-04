@@ -619,6 +619,12 @@ class AromaLinkBleProtocol(BleProtocol):
 
         return self._build_packet(bytes([AL_CMD_WRITE, AL_SUB_SCHEDULE]) + bytes(data))
 
+    def build_raw_day_schedule(self, weekday_mask: int, records: bytes) -> bytes:
+        """Write all five raw records without padding or rebuilding their flags."""
+        if not 0 < weekday_mask <= 0x7F or len(records) != 5 * 9:
+            raise ValueError("Expected a weekday mask and five Aroma-Link records")
+        return self._build_packet(bytes([AL_CMD_WRITE, AL_SUB_SCHEDULE, weekday_mask]) + records)
+
     def supports_fan(self) -> bool:
         return True
 
