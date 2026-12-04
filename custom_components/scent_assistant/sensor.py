@@ -395,7 +395,9 @@ class DiffuserWorkRemainSensor(SensorEntity):
 
     @property
     def available(self) -> bool:
-        return self._device.available and self.native_value is not None
+        # Outside the spraying phase the value is unknown, not unavailable:
+        # unavailable is reserved for a device HA cannot reach.
+        return self._device.available and self._device.state.work_remaining is not None
 
 
 class DiffuserPauseRemainSensor(SensorEntity):
@@ -432,7 +434,7 @@ class DiffuserPauseRemainSensor(SensorEntity):
 
     @property
     def available(self) -> bool:
-        return self._device.available and self.native_value is not None
+        return self._device.available and self._device.state.pause_remaining is not None
 
 
 class DiffuserRadarLevelSensor(SensorEntity):

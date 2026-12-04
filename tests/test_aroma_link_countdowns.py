@@ -23,8 +23,11 @@ class CountdownSnapshotTests(unittest.TestCase):
     def assert_values(self, work, pause):
         self.assertEqual(self.work.native_value, work)
         self.assertEqual(self.pause.native_value, pause)
-        self.assertEqual(self.work.available, work is not None)
-        self.assertEqual(self.pause.available, pause is not None)
+        # Outside its phase a counter reads unknown; the entity only goes
+        # unavailable when the device never reported that counter.
+        state = self.device.state
+        self.assertEqual(self.work.available, state.work_remaining is not None)
+        self.assertEqual(self.pause.available, state.pause_remaining is not None)
 
     def test_only_the_active_phase_exposes_its_counter(self):
         self.device.state.power = True
