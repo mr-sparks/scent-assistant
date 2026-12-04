@@ -3323,6 +3323,9 @@ class AromasoundProtocol(BleProtocol):
         self.mist_on = False
         self.mist_timer = 0
         self.mist_intermittent = False
+        # False until a mist reply arrived; the values above are placeholders
+        # till then, and F7 would write them over the unit's real settings.
+        self.mist_seen = False
 
     @staticmethod
     def frame(cmd: int, data: bytes | list[int] = b"") -> bytes:
@@ -3438,6 +3441,7 @@ class AromasoundProtocol(BleProtocol):
         ) and len(data) >= 6:
             # [2] intensity, [3] on, [4] timer, [5] intermittent.
             self.mist_level = self.model.level_from_wire(data[2])
+            self.mist_seen = True
             result.update(self._mist_updates(data[3] != 0, data[5] != 0))
             result["level"] = self.mist_level
             if data[4] in AROMASOUND_MIST_TIMERS:

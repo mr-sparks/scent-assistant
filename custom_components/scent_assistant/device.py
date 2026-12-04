@@ -1378,6 +1378,15 @@ class ScentDiffuserDevice:
         """Turn device on or off."""
         # Try BLE
         if self._ble_address:
+            if isinstance(self._protocol, AromasoundProtocol):
+                # Power is part of the F7 mist frame: read the other fields
+                # first so switching on doesn't reset intensity and timer.
+                if not await self._aromasound_read_mist():
+                    _LOGGER.warning(
+                        "%s didn't report its mist settings; switching %s with "
+                        "default intensity and no timer",
+                        self._ble_name, "on" if on else "off",
+                    )
             self._sent_revisions = (self._power_revision, self._phase_revision)
             cmd = self._protocol.build_power(on)
             if await self._ble_execute(cmd):
@@ -1648,7 +1657,8 @@ class ScentDiffuserDevice:
             )
         try:
             for frame in frames:
-                await self._ble_send(frame)
+                if not await self._ble_send(frame):
+                    return False
                 await asyncio.sleep(0.15)
         except (BleakError, asyncio.TimeoutError, OSError) as err:
             _LOGGER.warning("BLE write failed on %s: %s", self._ble_name, err)
@@ -1658,6 +1668,26 @@ class ScentDiffuserDevice:
             return False
         await asyncio.sleep(0.5)
         return True
+
+    async def _aromasound_read_mist(self) -> bool:
+        """Read the mist settings right before an F7 write.
+
+        F7 carries intensity, on/off, timer and mode together. The link is
+        closed when idle, so the cached values can be placeholders (nothing
+        read yet) or older than a change made on the unit or in the app;
+        writing them back would undo that change. Returns whether a mist
+        reply has been seen.
+        """
+        proto = self._protocol
+        if not await self._ble_connect():
+            return proto.mist_seen
+        try:
+            await self._ble_send(proto.build_query())
+        except (BleakError, asyncio.TimeoutError, OSError) as err:
+            _LOGGER.debug("Mist read failed on %s: %s", self._ble_name, err)
+            return proto.mist_seen
+        await asyncio.sleep(0.5)
+        return proto.mist_seen
 
     async def set_mist(
         self,
@@ -1675,6 +1705,12 @@ class ScentDiffuserDevice:
         proto = self._protocol
         if not isinstance(proto, AromasoundProtocol) or not self._ble_address:
             return False
+        if not await self._aromasound_read_mist():
+            raise HomeAssistantError(
+                f"{self._ble_name} hasn't reported its mist settings yet, so a "
+                "change could switch the mist off or reset its intensity. Try "
+                "again once it is in range" + self._last_seen_hint()
+            )
         frame = proto.build_mist(level=level, timer=timer, intermittent=intermittent)
         if not await self._aromasound_send([frame, proto.build_query()]):
             return False
