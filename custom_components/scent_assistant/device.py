@@ -66,6 +66,8 @@ _LOGGER = logging.getLogger(__name__)
 
 # How long to wait for a Scent Tech timer table / write acknowledgement.
 SCENT_TECH_REPLY_TIMEOUT = 4.0
+# Single post-Stop status request; leave ample time before the idle disconnect.
+AL_TIMED_STOP_READ_TIMEOUT = 3.0
 
 # Disconnect BLE after this many seconds of inactivity
 BLE_IDLE_DISCONNECT_SECONDS = 10
@@ -162,6 +164,10 @@ class ScentDiffuserDevice:
         # cached for the lifetime of the connection.
         self._ble_write_response: bool | None = None
         self._ble_lock = asyncio.Lock()
+        # Serializes our own Aroma-Link status reads and power commands
+        # with a timed stop/readback without adding another poller.
+        self._al_power_status_lock = asyncio.Lock()
+        self._al_stop_observer: Callable[[bytes], None] | None = None
         self._ble_disconnect_task: asyncio.Task | None = None
         self._ble_has_synced_time = False
         # NACK replies by sub-command, stamped with a running count so
@@ -687,9 +693,20 @@ class ScentDiffuserDevice:
                 # whether the subscription took, so the disconnect path
                 # can call stop_notify before tearing the link down.
                 try:
-                    await self._ble_client.start_notify(
-                        self._protocol.notify_char_uuid, self._on_ble_notification
-                    )
+                    notify = self._on_ble_notification
+                    if isinstance(self._protocol, AromaLinkBleProtocol):
+                        client = self._ble_client
+
+                        def notify(sender, data):
+                            # A callback queued by a superseded link cannot
+                            # supply a report for the current transaction.
+                            if self._ble_client is client and client.is_connected:
+                                observer = self._al_stop_observer
+                                if observer is not None:
+                                    observer(bytes(data))
+                                self._on_ble_notification(sender, data)
+
+                    await self._ble_client.start_notify(self._protocol.notify_char_uuid, notify)
                     self._ble_notify_subscribed = True
                 except Exception as err:
                     self._ble_notify_subscribed = False
@@ -1535,8 +1552,20 @@ class ScentDiffuserDevice:
     # Commands (BLE first, cloud fallback)
     # ------------------------------------------------------------------
 
+    def _uses_al_timed_stop_readback(self) -> bool:
+        return bool(
+            self._ble_address and not self.supports_cloud
+            and isinstance(self._protocol, AromaLinkBleProtocol)
+        )
+
     async def set_power(self, on: bool) -> bool:
         """Turn device on or off."""
+        if self._uses_al_timed_stop_readback():
+            async with self._al_power_status_lock:
+                return await self._set_power(on)
+        return await self._set_power(on)
+
+    async def _set_power(self, on: bool) -> bool:
         # Try BLE
         if self._ble_address:
             if isinstance(self._protocol, AromasoundProtocol):
@@ -1629,11 +1658,63 @@ class ScentDiffuserDevice:
 
     async def _momentary_off_later(self, delay: int) -> None:
         await asyncio.sleep(delay)
-        if not await self.set_power(False):
-            _LOGGER.warning(
-                "Momentary diffusion on %s: auto power-off failed — "
-                "the diffuser may still be running", self.name,
-            )
+        if self._uses_al_timed_stop_readback():
+            async with self._al_power_status_lock:
+                # Do not use set_power(False) here: it can publish an
+                # optimistic Off without a report. Keep its send/NACK path.
+                sent = await self._ble_execute(self._protocol.build_power(False))
+                confirmed = sent and await self._al_read_timed_stop_power()
+            if confirmed:
+                _LOGGER.debug("Momentary diffusion on %s: device reported power off", self.name)
+                return
+            if sent:
+                _LOGGER.warning(
+                    "Momentary diffusion on %s: auto power-off was not confirmed "
+                    "by the device — it may still be running", self.name,
+                )
+                return
+        elif await self.set_power(False):
+            return
+        _LOGGER.warning(
+            "Momentary diffusion on %s: auto power-off failed — "
+            "the diffuser may still be running", self.name,
+        )
+
+    async def _al_read_timed_stop_power(self) -> bool:
+        """Send one explicit status query and require fresh device-origin Off.
+
+        There is no request ID in the protocol. Scope the observation to this
+        read window and this subscribed client, not HA's cached/projected state.
+        Caller holds the power/status lock.
+        """
+        client = self._ble_client
+        if client is None or not client.is_connected or not self._ble_notify_subscribed:
+            return False
+        parser = AromaLinkBleProtocol()
+        reported: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
+
+        def observe(data: bytes) -> None:
+            if not reported.done():
+                power = parser.parse_framed_status_power(data)
+                if power is not None:
+                    reported.set_result(power)
+
+        self._al_stop_observer = observe
+        try:
+            async with asyncio.timeout(AL_TIMED_STOP_READ_TIMEOUT):
+                if not await self._ble_send(self._protocol.build_query()):
+                    return False
+                power = await reported
+                return bool(
+                    power is False and self._ble_client is client
+                    and client.is_connected and self._ble_notify_subscribed
+                )
+        except (BleakError, TimeoutError, OSError) as err:
+            _LOGGER.debug("Timed-stop status read on %s failed: %s", self.name, err)
+            return False
+        finally:
+            self._al_stop_observer = None
+            reported.cancel()
 
     async def set_fan(self, on: bool) -> bool:
         """Turn fan on or off (Aroma-Link + Scent Marketing AK)."""
@@ -2718,6 +2799,15 @@ class ScentDiffuserDevice:
 
     async def refresh_state(self, *, timed: bool = False) -> None:
         """Refresh device state."""
+        if self._uses_al_timed_stop_readback():
+            if timed and self._al_power_status_lock.locked():
+                return
+            async with self._al_power_status_lock:
+                await self._refresh_state(timed=timed)
+            return
+        await self._refresh_state(timed=timed)
+
+    async def _refresh_state(self, *, timed: bool = False) -> None:
         if self._ble_address:
             started = asyncio.get_event_loop().time()
             last_full = self._ble_full_refresh_ts
