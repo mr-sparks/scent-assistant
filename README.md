@@ -55,6 +55,7 @@
 | Scent Marketing diffusers (SA_* series) | Scent Marketing | BLE | V2 + V3 variants; Power, Fan, Program switch, intensity, schedule read-back |
 | Home Luxury Scents HLS-450+ | Home Luxury Scents | BLE | Rebadged Scent Marketing AK family |
 | Aromely Aro Max | Aromely | BLE | Power, Fan, daily schedule (work/pause), HVAC scent diffuser |
+| Scent Master Pro units (`YGZK-XXJ-TJ-…`) | Scent Master Pro | BLE | Same firmware as the Aro Max with five schedules: Schedule 1–5 switch, start/end, spray/pause and weekday entities, Spray Now button (rewrites the enable flag of a schedule that holds no program, which makes the unit spray once). No Power, Fan or battery: the unit has no register for them. Tested on a `-TJ-` unit only |
 | ADS644BT | AI-Diffuser | BLE | Power, schedule window + work/pause of the active slot, all six slots (the app's "Modes") as Schedule 1–6 entities, time sync, oil level/capacity/consumption with Oil Level and Oil Consumption numbers (refills, and the rate the unit counts down with) (HA keeps the level when the unit falls back to its last Oil Set after a power cycle or a schedule read; a refill entered while it is out of reach is written on the next connection; enter refills with the Oil Level number, since a refill made in the app to the same amount as last time looks like such a fallback and is ignored). Oil writes make the unit beep, so they only happen when you set one of these; detected by its `1F71` service UUID. Status and oil are polled every 5 min; the Refresh button re-reads everything. The clock is only set from Sync Time, because setting it makes the unit beep three times |
 | AFT Aroma diffusers (e.g. AF-05S) | AFT Aroma | BLE | Power, Fan, schedule (one of the four device slots), Diffuse Now (test spray), oil level countdown with reset; device PIN asked at setup (default 9999) |
 
@@ -388,7 +389,7 @@ This integration was built by reverse engineering the BLE protocols of both devi
 | Aroma-Link | `A5 AA AC ... C5 CC CA` | XOR | Power, fan, per-day scheduling (5 slots), time sync |
 | Tuya BLE (Aroma Buddy) | `55 AA ...` | Sum mod 256 | Power, scheduling (5 setups), time sync |
 | Scent Marketing AK | `8F` login (PIN 8888) + `2A`/`4A` schedule | None (length-framed) | Power, Fan, Program, schedule read-back; V2 + V3 variants |
-| Aromely Aro Max | `55 <dir> <reg> <type> [len payload]` on FFE0/FFE1/FFE2 | Sum mod 256 | Power, fan, daily schedule (work/pause as u16 seconds) |
+| Aromely Aro Max, Scent Master Pro | `55 <dir> <reg> <type> [len payload]` on FFE0/FFE1/FFE2 | Sum mod 256 | Power, fan, daily schedule (work/pause as u16 seconds); five schedules and Spray Now on `YGZK-XXJ-TJ-…` |
 | Scent Tech / ScentLab | `55 AA <len> <cmd> … <chk> 5A` on FFE1 (write + notify) | Negated sum | Power, five schedules (16-byte records), time sync, optional password |
 | Aromasound | `AA <cmd> <8 bytes> FF <crc>` on AE01, replies on AE02 | CRC-8/MAXIM | Mist (on, intensity, timer, mode), RGB / warm-white lamp, time sync |
 | AI-Diffuser | JSON envelope carrying a 24-byte `FE EF … EF FF` frame on Telink `2B10` (write + notify) | None (fixed length) | Power, active schedule slot, time sync, oil |

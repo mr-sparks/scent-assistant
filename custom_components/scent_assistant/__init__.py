@@ -405,7 +405,11 @@ async def _setup_oil_estimator(
             hass.config_entries.async_schedule_reload(entry.entry_id)
 
     entry.async_on_unload(entry.add_update_listener(_oil_options_updated))
-    if not wanted or device.device_type not in OIL_ESTIMATE_TYPES:
+    if (
+        not wanted
+        or device.device_type not in OIL_ESTIMATE_TYPES
+        or device.schedule_slot_count > 1
+    ):
         return
     try:
         estimator = OilEstimator(hass, device, entry)

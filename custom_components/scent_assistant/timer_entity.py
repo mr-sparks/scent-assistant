@@ -24,6 +24,9 @@ def timer_slots_for(device: ScentDiffuserDevice) -> range:
         return TIMER_SLOTS
     if device.device_type == DeviceType.AI_DIFFUSER:
         return AI_DIFFUSER_TIMER_SLOTS
+    # Aromely units of the multi-schedule firmware (Scent Master Pro app).
+    if device.device_type == DeviceType.AROMELY_ARO_MAX and device.schedule_slot_count > 1:
+        return range(1, device.schedule_slot_count + 1)
     return range(0)
 
 

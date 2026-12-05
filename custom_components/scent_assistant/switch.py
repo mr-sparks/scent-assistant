@@ -30,7 +30,11 @@ async def async_setup_entry(
     """Set up switch entities."""
     device: ScentDiffuserDevice = hass.data[DOMAIN][entry.entry_id]
 
-    entities: list[SwitchEntity] = [DiffuserPowerSwitch(device, entry)]
+    entities: list[SwitchEntity] = []
+    # Some units have no power of their own: their only on/off register is a
+    # schedule's enable flag, which has its own switch below.
+    if device.supports_power:
+        entities.append(DiffuserPowerSwitch(device, entry))
 
     is_cloud = entry.data.get("connection_mode") == "cloud"
     if not is_cloud:
@@ -70,8 +74,9 @@ async def async_setup_entry(
 
     if device.device_type == DeviceType.SCENT_TECH:
         entities.extend(ScentTechTimerSwitch(device, slot) for slot in TIMER_SLOTS)
-    # AI-Diffuser: the app's six "Modes".
-    if device.device_type == DeviceType.AI_DIFFUSER:
+    # AI-Diffuser: the app's six "Modes"; Aromely multi-schedule units: the
+    # app's five settings.
+    if device.device_type in (DeviceType.AI_DIFFUSER, DeviceType.AROMELY_ARO_MAX):
         entities.extend(ScentTechTimerSwitch(device, slot) for slot in timer_slots_for(device))
 
     async_add_entities(entities)

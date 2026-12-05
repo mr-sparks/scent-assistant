@@ -210,6 +210,22 @@ AROMELY_REG_LABEL = 0xDC        # note/label (read)
 AROMELY_REG_SCHED1 = 0xF1       # schedule slot 1 incl. enabled flag (read)
 AROMELY_REG_SCHED_ALL = 0xF2    # all four schedule slots (read)
 
+# Multi-schedule units of the same firmware (`YGZK-XXJ-TJ-…`, the Scent
+# Master Pro app, com.xxiot.bx.scent). Five schedules: records in registers
+# 0x01..0x05 and their enable flags in 0x11..0x15 (0x11 is the "power"
+# register above, i.e. schedule 1's flag). 0xD1 reads all five records at
+# once and the unit answers it with command 0xF2. These units have no fan or
+# level register that answers. Detected from the local name, anchored to the
+# prefix: only units that were seen with this layout are listed.
+AROMELY_MULTI_SLOT_NAME_PREFIXES = ("YGZK-XXJ-TJ-",)
+AROMELY_SLOTS = 5
+AROMELY_REG_ENABLE_1 = 0x11     # 0x11..0x15: enable flag of schedules 1..5
+AROMELY_REG_SCHED_BLOCK = 0xD1  # read: all five schedule records (reply is 0xF2)
+AROMELY_REG_NOTE = 0xDB         # read: 16-byte UTF-8 note (multi-schedule units)
+AROMELY_RECORD_SIZE = 10        # enabled, mask, start h/m, end h/m, work u16, pause u16
+AROMELY_BLOCK_BYTES = AROMELY_SLOTS * AROMELY_RECORD_SIZE
+AROMELY_DAYS = (0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40)  # Mon..Sun
+
 # ---------------------------------------------------------------------------
 # Scent Tech / ScentLab (YooAI OEM) — `55 AA LEN CMD DATA… CHK 5A`
 # ---------------------------------------------------------------------------

@@ -64,8 +64,9 @@ async def async_setup_entry(
         entities.append(ScheduleModeSelect(device, entry))
     if device.device_type == DeviceType.SCENT_TECH:
         entities.extend(ScentTechTimerDays(device, slot) for slot in TIMER_SLOTS)
-    # AI-Diffuser: the app's six "Modes".
-    if device.device_type == DeviceType.AI_DIFFUSER:
+    # AI-Diffuser: the app's six "Modes"; Aromely multi-schedule units: the
+    # app's five settings.
+    if device.device_type in (DeviceType.AI_DIFFUSER, DeviceType.AROMELY_ARO_MAX):
         entities.extend(
             ScentTechTimerDays(device, slot) for slot in timer_slots_for(device)
         )
