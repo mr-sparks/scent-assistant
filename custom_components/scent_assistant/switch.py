@@ -7,9 +7,10 @@ from homeassistant.components.switch import SwitchEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+import homeassistant.helpers.entity_registry as er
 
 from .capability_entity import add_when_present
-from .const import DOMAIN, DeviceType
+from .const import CONF_AK_CY, DOMAIN, DeviceType
 from .device import ScentDiffuserDevice
 from .timer_entity import TIMER_SLOTS, ScentTechTimerEntity, timer_slots_for
 
@@ -46,15 +47,16 @@ async def async_setup_entry(
 
     # Scent Marketing devices expose extra controls when running on BLE.
     if device.device_type in SCENT_MARKETING_TYPES and not is_cloud:
-        entities.append(DiffuserLockSwitch(device, entry))
         if device.device_type == DeviceType.SCENT_MARKETING_AK:
-            # AK: the control bitmask carries a lamp bit.
+            # AK: the control bitmask carries a lock and a lamp bit.
             # (The fan switch is already added above via `device.fan_present`,
             # which is True for AK; appending it here too would register a
             # second entity with the same `_fan` unique_id and HA would
             # reject the duplicate.)
-            entities.append(DiffuserLampSwitch(device, entry))
-        elif device.device_type == DeviceType.SCENT_MARKETING_GW:
+            _add_ak_lock_and_lamp(hass, entry, device, entities)
+        else:
+            entities.append(DiffuserLockSwitch(device, entry))
+        if device.device_type == DeviceType.SCENT_MARKETING_GW:
             # GW: DP 11 (light). Not every GW unit has a lamp, so the
             # switch appears once the unit has reported DP 11. The
             # encrypted variant is left out until its write is confirmed
@@ -80,6 +82,51 @@ async def async_setup_entry(
         entities.extend(ScentTechTimerSwitch(device, slot) for slot in timer_slots_for(device))
 
     async_add_entities(entities)
+
+
+def _add_ak_lock_and_lamp(
+    hass: HomeAssistant,
+    entry: ConfigEntry,
+    device: ScentDiffuserDevice,
+    entities: list[SwitchEntity],
+) -> None:
+    """Child lock and Lamp for AK units, except the CY firmware.
+
+    CY units report `4D <power> FF`: the mask is always FF, so neither bit
+    can be read, and their app shows neither control (#69). The firmware is
+    only known after the first login, so the switches are created as before
+    and removed once a unit turns out to be CY; that is remembered in the
+    config entry, and they are not created again.
+    """
+    unique_ids = {f"{device.unique_id}_lock", f"{device.unique_id}_lamp"}
+
+    def remove_registered() -> None:
+        registry = er.async_get(hass)
+        for reg_entry in er.async_entries_for_config_entry(registry, entry.entry_id):
+            if reg_entry.unique_id in unique_ids:
+                _LOGGER.info(
+                    "Removing %s: this firmware has no such control", reg_entry.entity_id
+                )
+                registry.async_remove(reg_entry.entity_id)
+
+    if entry.data.get(CONF_AK_CY):
+        remove_registered()
+        return
+
+    entities.append(DiffuserLockSwitch(device, entry))
+    entities.append(DiffuserLampSwitch(device, entry))
+
+    def on_state_update() -> None:
+        if not device.ak_cy_variant:
+            return
+        remove()
+        remove_registered()
+        hass.config_entries.async_update_entry(
+            entry, data={**entry.data, CONF_AK_CY: True}
+        )
+
+    remove = device.register_state_callback(on_state_update)
+    device._capability_unsubs.append(remove)
 
 
 class _PendingSwitch(SwitchEntity):

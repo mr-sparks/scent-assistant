@@ -143,6 +143,7 @@ async def async_get_config_entry_diagnostics(
             "oil_estimate": _oil_estimate(device),
             "ble_connect": device.ble_connect_diagnostics if device else None,
             "ak_cy_variant": device.ak_cy_variant if device else None,
+            "ak_v2": device.ak_v2_info if device else None,
             "gw_gear_limits": device.gw_gear_limits if device else None,
             "ai_diffuser_schedule": device.ai_diffuser_schedule if device else None,
             "supports_fan": device.supports_fan if device else None,

@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from dataclasses import asdict, dataclass, field, replace
 
 from .const import (
+    DEFAULT_WORK_DURATION, DEFAULT_PAUSE_DURATION,
     DeviceType,
     SERVICE_UUID, CHAR_WRITE_UUID, CHAR_NOTIFY_UUID,
     SCENTIMENT_SERVICE_UUID, SCENTIMENT_CHAR_WRITE_UUID, SCENTIMENT_CHAR_NOTIFY_UUID,
@@ -1396,6 +1397,14 @@ class ScentMarketingAkProtocol(BleProtocol):
         # Set from the login reply's "CY_" tag (see SM_AK_LOGIN_TAG_CY).
         # Kept across connects: it describes the firmware, not a session.
         self._cy_variant = False
+        # V2 firmware (#83). Slot 1's read-back says whether the unit takes
+        # custom work/pause durations (then schedule frames are 19 bytes and
+        # carry them) and how many grades it has. None = not read yet.
+        self._v2_custom: bool | None = None
+        self._v2_max_grade: int | None = None
+        # Every slot as last read: index -> dict(enabled, start_hour,
+        # start_minute, end_hour, end_minute, mask, grade, work, pause).
+        self._v2_slots: dict[int, dict] = {}
 
     # ------------------------------------------------------------------
     # Login handshake (must complete before any other write)
@@ -1410,6 +1419,15 @@ class ScentMarketingAkProtocol(BleProtocol):
     def is_cy_variant(self) -> bool:
         """True for the "CY_V3.0" firmware that pushes its state unasked."""
         return self._cy_variant
+
+    @property
+    def v2_custom_capable(self) -> bool:
+        """True for a V2 unit that reported the custom work/pause flag."""
+        return self._v3_mode is False and self._v2_custom is True
+
+    @property
+    def v2_max_grade(self) -> int | None:
+        return self._v2_max_grade
 
     @property
     def login_completed(self) -> bool:
@@ -1463,6 +1481,42 @@ class ScentMarketingAkProtocol(BleProtocol):
 
     def build_power(self, on: bool) -> bytes:
         return self._build_control(SM_AK_CTRL_BIT_ONOFF, on)
+
+    def build_v2_power_schedules(self, on: bool, slot_index: int = 1) -> list[bytes]:
+        """Schedule frames that switch a V2 unit on or off.
+
+        The app shows no power button for V2: a unit runs while a slot is
+        enabled, and plug-in models ignore the 0x2D power bit (#83). Off
+        clears the enabled bit of every slot that has it; on sets it for
+        `slot_index`. Every other field is written back as it was read.
+        Empty until the slots have been read.
+        """
+        if self._v3_mode is not False:
+            return []
+        if on:
+            targets = [slot_index] if slot_index in self._v2_slots else []
+        else:
+            targets = [i for i, s in sorted(self._v2_slots.items()) if s["enabled"]]
+        frames = []
+        for index in targets:
+            stored = self._v2_slots[index]
+            if stored["enabled"] == on:
+                continue
+            slot = ScheduleSlot(
+                start_hour=stored["start_hour"], start_minute=stored["start_minute"],
+                end_hour=stored["end_hour"], end_minute=stored["end_minute"],
+                enabled=on,
+                work_seconds=stored["work"] or DEFAULT_WORK_DURATION,
+                pause_seconds=stored["pause"] or DEFAULT_PAUSE_DURATION,
+            )
+            frames.append(self._build_schedule_v2(
+                slot, stored["mask"], index, stored["grade"],
+                custom_capable=self._v2_custom is True,
+                custom_mode=stored["grade"] == 0,
+                max_grade=self._v2_max_grade,
+            ))
+            stored["enabled"] = on
+        return frames
 
     def build_lock(self, on: bool) -> bytes:
         return self._build_control(SM_AK_CTRL_BIT_LOCK, on)
@@ -1572,7 +1626,12 @@ class ScentMarketingAkProtocol(BleProtocol):
                 custom_mode=custom_mode,
                 cy_variant=self._cy_variant,
             )
-        return self._build_schedule_v2(slot, weekday_mask, index, intensity)
+        return self._build_schedule_v2(
+            slot, weekday_mask, index, intensity,
+            custom_capable=self._v2_custom is True,
+            custom_mode=custom_mode,
+            max_grade=self._v2_max_grade,
+        )
 
     @staticmethod
     def _build_schedule_v2(
@@ -1580,18 +1639,39 @@ class ScentMarketingAkProtocol(BleProtocol):
         weekday_mask: int,
         index: int,
         intensity: int,
+        custom_capable: bool = False,
+        custom_mode: bool = True,
+        max_grade: int | None = None,
     ) -> bytes:
-        """V2 schedule frame (16 bytes), matching @Mins95's captures:
+        """V2 schedule frame, matching @Mins95's captures:
 
             03 SS HH MM HH MM DD LL 00 00 00 00 00 00 00 00
 
         where SS = index low-nibble + 0x10 if enabled, DD = day mask,
         LL = intensity level. Trailing bytes are zero-padded.
+
+        Units that report the custom flag take a 19-byte frame with the
+        work and pause seconds as big-endian u16 at offsets 15 and 17
+        (app: `DeviceTimeModel.writeData`, `isCustom()` branch). LL = 0
+        selects those durations, any other value a grade of the unit's
+        table. Without the durations such a unit stores 0 s / 0 s and
+        mists without a pause (#83).
         """
         status = (index & 0x0F)
         if slot.enabled:
             status |= 0x10
-        out = bytearray(16)
+        if custom_capable:
+            out = bytearray(19)
+            work = max(0, min(0xFFFF, int(slot.work_seconds)))
+            pause = max(0, min(0xFFFF, int(slot.pause_seconds)))
+            out[15], out[16] = (work >> 8) & 0xFF, work & 0xFF
+            out[17], out[18] = (pause >> 8) & 0xFF, pause & 0xFF
+            if custom_mode:
+                intensity = 0
+            else:
+                intensity = max(1, min(max_grade or 10, int(intensity)))
+        else:
+            out = bytearray(16)
         out[0] = SM_AK_CMD_SCHEDULE_V2
         out[1] = status & 0xFF
         out[2] = slot.start_hour & 0xFF
@@ -1912,16 +1992,39 @@ class ScentMarketingAkProtocol(BleProtocol):
             # SS lower nibble = slot index, 0x10 bit = enabled. Trailing
             # bytes carry work/pause and other slot config that we
             # currently don't surface as separate state.
-            if data[1] & 0x10:
+            index = data[1] & 0x0F
+            enabled = bool(data[1] & 0x10)
+            work = pause = None
+            if len(data) >= 19:
+                # app: customWork = bytes 15..16, customStop = bytes 17..18
+                work = (data[15] << 8) | data[16]
+                pause = (data[17] << 8) | data[18]
+            if index == 1 and len(data) >= 10:
+                # Slot 1 also carries the unit's capabilities (app:
+                # setMaxGrade(b[8]); byte 9 bit 3 = custom durations).
+                self._v2_max_grade = data[8] or None
+                self._v2_custom = bool(data[9] & 0x08)
+            self._v2_slots[index] = {
+                "enabled": enabled,
+                "start_hour": data[2], "start_minute": data[3],
+                "end_hour": data[4], "end_minute": data[5],
+                "mask": data[6], "grade": data[7],
+                "work": work, "pause": pause,
+            }
+            if enabled:
                 # Only absorb the slot the device says is enabled.
                 self._absorb_schedule(
-                    slot_index=data[1] & 0x0F,
+                    slot_index=index,
                     start_hour=data[2], start_minute=data[3],
                     end_hour=data[4], end_minute=data[5],
                     weekday_mask=data[6],
                     intensity=data[7],
                     result=result,
+                    work_seconds=work, pause_seconds=pause,
                 )
+                if self._v2_custom:
+                    # Grade 0 = the unit runs the custom durations.
+                    result["schedule_custom_mode"] = data[7] == 0
                 # V2 firmware has no dedicated power-state read opcode —
                 # the only readable signal that the device is "on" is
                 # the enabled-slot bit. Mirror it into `state.power` so
@@ -1931,6 +2034,24 @@ class ScentMarketingAkProtocol(BleProtocol):
                 result["power"] = True
                 result["phase"] = "idle"
                 result["schedule_enabled"] = True
+            elif not any(s["enabled"] for s in self._v2_slots.values()):
+                # No slot is enabled: on V2 that is "off". Keep showing the
+                # times of slot 1 so they can be edited before switching on.
+                if index == 1:
+                    self._absorb_schedule(
+                        slot_index=index,
+                        start_hour=data[2], start_minute=data[3],
+                        end_hour=data[4], end_minute=data[5],
+                        weekday_mask=data[6],
+                        intensity=data[7],
+                        result=result,
+                        work_seconds=work, pause_seconds=pause,
+                    )
+                    if self._v2_custom:
+                        result["schedule_custom_mode"] = data[7] == 0
+                result["power"] = False
+                result["phase"] = "off"
+                result["schedule_enabled"] = False
 
         elif op == SM_AK_RESP_SCHEDULE_V3 and len(data) >= 14:
             # Offset 1 is the diffuser endpoint. Single-pump units report

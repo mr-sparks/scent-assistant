@@ -121,7 +121,7 @@ class ScheduleModeSelect(SelectEntity):
     def available(self) -> bool:
         return (
             self._device.available
-            and self._device.protocol_is_v3
+            and self._device.schedule_modes_supported
             and self._device.state.schedule_custom_mode is not None
         )
 

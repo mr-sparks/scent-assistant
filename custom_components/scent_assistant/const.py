@@ -790,6 +790,7 @@ CONF_REFRESH_INTERVAL = "refresh_interval"
 # our control commands).
 CONF_GW_PASSWORD = "gw_password"
 CONF_AFT_PIN = "aft_pin"
+CONF_AK_CY = "ak_cy"            # AK unit logged in as CY firmware: no lock, no lamp
 CONF_AFT_SLOT = "aft_slot"      # AFT schedule slot HA manages, fixed once chosen
 
 # ---------------------------------------------------------------------------

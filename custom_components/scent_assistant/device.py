@@ -496,6 +496,31 @@ class ScentDiffuserDevice:
         return False
 
     @property
+    def schedule_modes_supported(self) -> bool:
+        """True where the unit has a Level and a Custom schedule mode.
+
+        AK V3 always; AK V2 only when the unit reported the custom flag.
+        """
+        proto = self._protocol
+        if isinstance(proto, ScentMarketingAkProtocol):
+            return proto.is_v3 or proto.v2_custom_capable
+        return False
+
+    @property
+    def ak_v2_info(self) -> dict | None:
+        """What a V2 AK unit reported about itself (diagnostics)."""
+        proto = self._protocol
+        if not isinstance(proto, ScentMarketingAkProtocol) or proto.is_v3 or not proto.login_completed:
+            return None
+        return {
+            "custom_durations": proto.v2_custom_capable,
+            "max_grade": proto.v2_max_grade,
+            "slots_enabled": {
+                index: slot["enabled"] for index, slot in sorted(proto._v2_slots.items())
+            },
+        }
+
+    @property
     def ak_cy_variant(self) -> bool | None:
         """True for an AK device that logged in as "CY_V3.0" (diagnostics)."""
         proto = self._protocol
@@ -1563,7 +1588,7 @@ class ScentDiffuserDevice:
                     )
             self._sent_revisions = (self._power_revision, self._phase_revision)
             cmd = self._protocol.build_power(on)
-            if await self._ble_execute(cmd):
+            if await self._ble_execute(cmd) and await self._ak_v2_power(on):
                 power_revision, phase_revision = self._sent_revisions
                 if self._power_revision == power_revision:
                     self._state.power = on
@@ -1587,6 +1612,27 @@ class ScentDiffuserDevice:
             return success
 
         return False
+
+    async def _ak_v2_power(self, on: bool) -> bool:
+        """Switch a V2 AK unit through its schedule's enabled bit.
+
+        V2 has no power of its own in the app: the unit runs while a slot
+        is enabled, and plug-in models ignore the 0x2D power bit (#83).
+        The 0x2D frame is still sent first for the units that act on it.
+        True for every other device.
+        """
+        proto = self._protocol
+        if not isinstance(proto, ScentMarketingAkProtocol) or proto.is_v3:
+            return True
+        if not proto.login_completed:
+            return True
+        frames = proto.build_v2_power_schedules(on, self._state.schedule_slot or 1)
+        for frame in frames:
+            if not await self._ble_execute(frame):
+                return False
+        if frames:
+            self._state.schedule_enabled = on
+        return True
 
     async def test_spray(self) -> bool:
         """One native test spray (AFT Aroma command 0x05)."""
@@ -1807,7 +1853,7 @@ class ScentDiffuserDevice:
         if not isinstance(self._protocol, ScentMarketingAkProtocol):
             return False
         # Clamp to the firmware-accepted range. V2 caps at 10, V3 at 20.
-        max_value = 20 if self._protocol.is_v3 else 10
+        max_value = 20 if self._protocol.is_v3 else (self._protocol.v2_max_grade or 10)
         clamped = max(0, min(max_value, int(intensity)))
         self._state.intensity = clamped
         self._notify_state_changed()
@@ -1981,7 +2027,7 @@ class ScentDiffuserDevice:
         """
         if not isinstance(self._protocol, ScentMarketingAkProtocol):
             return False
-        if not self._protocol.is_v3:
+        if not self.schedule_modes_supported:
             return False
         self._state.schedule_custom_mode = custom
         self._notify_state_changed()
@@ -2138,6 +2184,7 @@ class ScentDiffuserDevice:
         # one-axis edit never inherits today's enabled bit — on a week
         # with the weekend off, an edit made on Saturday would otherwise
         # switch the whole week off.
+        enabled_requested = enabled
         if enabled is None:
             enabled = True
         work = self._state.work_seconds or DEFAULT_WORK_DURATION
@@ -2185,6 +2232,17 @@ class ScentDiffuserDevice:
                     [slot], weekday_mask=weekday_mask, custom_mode=custom_mode,
                 )
             elif isinstance(self._protocol, ScentMarketingAkProtocol):
+                # The frame differs between V2, V2 with custom durations
+                # and V3, which only the login and the slot read tell.
+                if not self._protocol.login_completed:
+                    await self._ble_connect()
+                index = 1
+                if self._protocol.login_completed and not self._protocol.is_v3:
+                    # V2: write the slot that is shown, and keep it off if
+                    # the unit is off; there the enabled bit is the power.
+                    index = self._state.schedule_slot or 1
+                    if enabled_requested is None and self._state.power is False:
+                        enabled = False
                 slot = ScheduleSlot(
                     start_hour=s_h, start_minute=s_m, end_hour=e_h, end_minute=e_m,
                     enabled=enabled, work_seconds=work, pause_seconds=pause,
@@ -2209,7 +2267,7 @@ class ScentDiffuserDevice:
                     resolved_mode = custom_mode
                 cmd = self._protocol.build_schedule(
                     slot, weekday_mask=weekday_mask, intensity=level,
-                    custom_mode=resolved_mode,
+                    custom_mode=resolved_mode, index=index,
                 )
                 self._state.schedule_custom_mode = resolved_mode
             elif isinstance(self._protocol, AromelyAroMaxProtocol):
