@@ -510,7 +510,13 @@ def _has_refresh_option(entry: config_entries.ConfigEntry) -> bool:
 
 
 def _has_oil_option(entry: config_entries.ConfigEntry) -> bool:
-    return _entry_device_type(entry) in OIL_ESTIMATE_TYPES
+    device_type = _entry_device_type(entry)
+    if device_type is None or device_type not in OIL_ESTIMATE_TYPES:
+        return False
+    # The estimate follows one schedule window; a unit holding several
+    # independent schedules has no such window.
+    protocol = get_protocol(device_type, name=entry.data.get(CONF_BLE_NAME))
+    return getattr(protocol, "slot_count", 1) == 1
 
 
 class ScentDiffuserOptionsFlow(config_entries.OptionsFlow):

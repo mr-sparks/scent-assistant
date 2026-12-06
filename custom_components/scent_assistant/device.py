@@ -405,6 +405,19 @@ class ScentDiffuserDevice:
         return self._protocol.supports_fan()
 
     @property
+    def supports_power(self) -> bool:
+        """False for units whose only on/off register is a schedule's flag."""
+        return self._protocol.supports_power()
+
+    @property
+    def schedule_slot_count(self) -> int:
+        """Independent schedules the unit holds (1 unless it reports more)."""
+        proto = self._protocol
+        if isinstance(proto, AromelyAroMaxProtocol):
+            return proto.slot_count
+        return 1
+
+    @property
     def supports_oil_percent(self) -> bool:
         # App oil read order (dynaGetRemainOli): low-oil 52 1D if the unit
         # has oil detection, else 52 1E if oijShowType, and only then the
@@ -1980,6 +1993,8 @@ class ScentDiffuserDevice:
         """Set the spray work duration and write to device."""
         if isinstance(self._protocol, AiDiffuserProtocol):
             return await self._set_ai_diffuser_active_slot(run_seconds=seconds)
+        if self.schedule_slot_count > 1:
+            return await self._set_aromely_active_slot(run_seconds=seconds)
         self.require_schedule_read()
         self.require_app_mode()
         previous = self._state.work_seconds
@@ -1995,6 +2010,8 @@ class ScentDiffuserDevice:
         """Set the pause duration and write to device."""
         if isinstance(self._protocol, AiDiffuserProtocol):
             return await self._set_ai_diffuser_active_slot(pause_seconds=seconds)
+        if self.schedule_slot_count > 1:
+            return await self._set_aromely_active_slot(pause_seconds=seconds)
         self.require_schedule_read()
         self.require_app_mode()
         previous = self._state.pause_seconds
@@ -2017,6 +2034,11 @@ class ScentDiffuserDevice:
         """
         if isinstance(self._protocol, AiDiffuserProtocol):
             return await self._set_ai_diffuser_active_slot(
+                start_minute=start_hour * 60 + start_minute,
+                stop_minute=end_hour * 60 + end_minute,
+            )
+        if self.schedule_slot_count > 1:
+            return await self._set_aromely_active_slot(
                 start_minute=start_hour * 60 + start_minute,
                 stop_minute=end_hour * 60 + end_minute,
             )
@@ -2045,6 +2067,18 @@ class ScentDiffuserDevice:
         enabled: bool | None = None,
     ) -> bool:
         """Set a full schedule on the device."""
+        if self.schedule_slot_count > 1:
+            # The schedule in use: record and, if asked, its enable flag.
+            changes: dict = {
+                "weekdays": weekday_mask,
+                "start_minute": start_hour * 60 + start_minute,
+                "stop_minute": end_hour * 60 + end_minute,
+                "run_seconds": work_seconds,
+                "pause_seconds": pause_seconds,
+            }
+            if enabled is not None:
+                changes["enabled"] = enabled
+            return await self._set_aromely_active_slot(**changes)
         kept = {
             field: getattr(self._state, field) for field in (
                 "start_hour", "start_minute", "end_hour", "end_minute",
@@ -2262,6 +2296,8 @@ class ScentDiffuserDevice:
         """
         if isinstance(self._protocol, AiDiffuserProtocol) and self._ble_address:
             return await self._set_ai_diffuser_slot(slot, **changes)
+        if self.schedule_slot_count > 1 and self._ble_address:
+            return await self._set_aromely_slot(slot, **changes)
         if not isinstance(self._protocol, ScentTechProtocol) or not self._ble_address:
             return False
         async with self._timer_write_lock:
@@ -2540,6 +2576,140 @@ class ScentDiffuserDevice:
             raise HomeAssistantError(
                 f"Could not set the oil consumption on {self._ble_name} ({reason})"
             )
+
+    async def _set_aromely_active_slot(self, **changes) -> bool:
+        """Edit the schedule the single Start/End/Work/Pause entities follow."""
+        proto = self._protocol
+        slot = proto.slot if isinstance(proto, AromelyAroMaxProtocol) else 1
+        return await self._set_aromely_slot(slot, **changes)
+
+    async def _set_aromely_slot(self, slot: int, **changes) -> bool:
+        """Edit one of the five schedules of a multi-schedule unit.
+
+        The firmware keeps each schedule as one record (day mask, window,
+        work/pause) plus its own enable flag in another register, so an edit
+        writes the record and, when the flag changes, the flag too. Success
+        requires the read-back to match what was written.
+        """
+        proto = self._protocol
+        if not isinstance(proto, AromelyAroMaxProtocol) or not proto.multi_slot:
+            return False
+        if changes.get("weekdays") is not None:
+            # The unit's mask is bits 0..6; the shared entity sets bit 7 as
+            # the apps' "at least one day" marker.
+            changes["weekdays"] = changes["weekdays"] & 0x7F
+        async with self._timer_write_lock:
+            if not await self._ble_connect():
+                return False
+            try:
+                timer = (self._state.timer_slots or {}).get(slot)
+                if timer is None:
+                    if not await self._ble_execute(proto.build_query()):
+                        return False
+                    await asyncio.sleep(0.4)
+                    timer = (self._state.timer_slots or {}).get(slot)
+                if timer is None:
+                    _LOGGER.warning(
+                        "%s: schedule %s not available for writing", self._ble_name, slot,
+                    )
+                    return False
+                updated = timer.with_changes(**changes)
+                if not (0 <= updated.start_minute <= 1439 and 0 <= updated.stop_minute <= 1439):
+                    _LOGGER.warning("%s: times must be within one day", self._ble_name)
+                    return False
+                if not await self._ble_execute(proto.build_slot_frame(slot, updated)):
+                    return False
+                if updated.enabled != timer.enabled and not await self._ble_execute(
+                    proto.build_slot_enable(slot, updated.enabled)
+                ):
+                    return False
+                await asyncio.sleep(0.4)
+                if not await self._ble_execute(proto.build_query()):
+                    return False
+                await asyncio.sleep(0.4)
+                confirmed = (self._state.timer_slots or {}).get(slot)
+                if confirmed != updated:
+                    _LOGGER.warning(
+                        "%s: schedule %s write not confirmed by read-back",
+                        self._ble_name, slot,
+                    )
+                    return False
+                return True
+            except (BleakError, asyncio.TimeoutError, OSError) as err:
+                _LOGGER.warning("%s: schedule write failed: %s", self._ble_name, err)
+                self._ble_last_failure_ts = asyncio.get_event_loop().time()
+                async with self._ble_lock:
+                    await self._teardown_ble_client(reason="write-failure")
+                return False
+
+    def _spray_slot(self) -> int | None:
+        """A schedule without a program that a manual spray can pulse.
+
+        One that is off is preferred, since that is the case that was tried
+        on hardware; an enabled slot that holds no program is the fallback,
+        and its flag is put back afterwards.
+        """
+        proto = self._protocol
+        if not isinstance(proto, AromelyAroMaxProtocol):
+            return None
+        slots = self._state.timer_slots or {}
+        free = [slot for slot, timer in sorted(slots.items()) if not proto.programmed(timer)]
+        off = [slot for slot in free if not slots[slot].enabled]
+        return (off or free or [None])[0]
+
+    async def spray_now(self) -> bool:
+        """Run one spray cycle now on a multi-schedule unit.
+
+        The firmware has no one-shot command, but it sprays when the enable
+        flag of a schedule is rewritten. This flips the flag of a schedule
+        that holds no program and puts it back, then reads the block to check
+        the flag ended where it started. If either write or the check fails,
+        the flag is written back once more and the failure is reported.
+        """
+        proto = self._protocol
+        if not isinstance(proto, AromelyAroMaxProtocol) or not proto.multi_slot:
+            return False
+        async with self._timer_write_lock:
+            if not await self._ble_connect():
+                return False
+            try:
+                slot = self._spray_slot()
+                if slot is None:
+                    if not await self._ble_execute(proto.build_query()):
+                        return False
+                    await asyncio.sleep(0.4)
+                    slot = self._spray_slot()
+                if slot is None:
+                    raise HomeAssistantError(
+                        f"{self._ble_name}: every schedule holds a program, so there "
+                        "is none to pulse for a manual spray. Clear one first."
+                    )
+                original = (self._state.timer_slots or {})[slot].enabled
+                flipped = await self._ble_execute(proto.build_slot_enable(slot, not original))
+                await asyncio.sleep(0.4)
+                restored = await self._ble_execute(proto.build_slot_enable(slot, original))
+                if flipped and restored:
+                    await asyncio.sleep(0.4)
+                    await self._ble_execute(proto.build_query())
+                    await asyncio.sleep(0.4)
+                    now = (self._state.timer_slots or {}).get(slot)
+                    if now is not None and now.enabled == original:
+                        return True
+                    restored = await self._ble_execute(proto.build_slot_enable(slot, original))
+                elif not restored:
+                    restored = await self._ble_execute(proto.build_slot_enable(slot, original))
+                _LOGGER.warning(
+                    "%s: manual spray did not complete cleanly; schedule %s %s",
+                    self._ble_name, slot,
+                    "was put back" if restored else "may have been left toggled",
+                )
+                return False
+            except (BleakError, asyncio.TimeoutError, OSError) as err:
+                _LOGGER.warning("%s: manual spray failed: %s", self._ble_name, err)
+                self._ble_last_failure_ts = asyncio.get_event_loop().time()
+                async with self._ble_lock:
+                    await self._teardown_ble_client(reason="spray-failure")
+                return False
 
     async def _set_ai_diffuser_active_slot(self, **changes) -> bool:
         """Edit the slot the unit is in (the single Start/End/Work/Pause entities).

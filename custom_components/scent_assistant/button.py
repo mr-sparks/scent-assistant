@@ -6,6 +6,7 @@ import logging
 from homeassistant.components.button import ButtonEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import DOMAIN, DeviceType
@@ -39,6 +40,10 @@ async def async_setup_entry(
     # AI-Diffuser polls status and oil only; Refresh re-reads everything.
     if device.device_type == DeviceType.AI_DIFFUSER:
         entities.append(AiDiffuserRefreshButton(device, entry))
+    # Multi-schedule Aromely units have no one-shot command, but the firmware
+    # sprays when a schedule's enable flag is rewritten.
+    if device.device_type == DeviceType.AROMELY_ARO_MAX and device.schedule_slot_count > 1:
+        entities.append(SprayNowButton(device, entry))
     # Optional oil estimate (off unless enabled in the entry's options).
     estimator = getattr(device, "oil_estimator", None)
     if estimator is not None:
@@ -148,6 +153,32 @@ class RefreshSchedulesButton(ButtonEntity):
 
     async def async_press(self) -> None:
         await self._device.refresh_state()
+
+
+class SprayNowButton(ButtonEntity):
+    """One spray cycle on demand, for automations."""
+
+    _attr_has_entity_name = True
+    _attr_name = "Spray Now"
+    _attr_icon = "mdi:spray"
+
+    def __init__(self, device: ScentDiffuserDevice, entry: ConfigEntry) -> None:
+        self._device = device
+        self._attr_unique_id = f"{device.unique_id}_spray_now"
+        self._attr_device_info = {
+            "identifiers": {(DOMAIN, device.unique_id)},
+        }
+
+    @property
+    def available(self) -> bool:
+        return self._device.connection_mode == "ble"
+
+    async def async_press(self) -> None:
+        if not await self._device.spray_now():
+            raise HomeAssistantError(
+                f"{self._device.name}: the manual spray did not complete; "
+                "see the log for the state the schedule was left in."
+            )
 
 
 class AiDiffuserRefreshButton(RefreshSchedulesButton):

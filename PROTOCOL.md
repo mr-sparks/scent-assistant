@@ -467,6 +467,180 @@ light_type 1 = on/off (status 1 = on), 3/7 = colour wheel (status 1 or 2 = on).
 
 ---
 
+## Aromely Aro Max and Scent Master Pro (`YGZK-XXJ-…`)
+
+The OEM firmware behind the Aromely Aro Max and the Scent Master Pro app
+(`com.xxiot.bx.scent`, also sold as Breeze / Diffmely X-series / Aromatex /
+Guangdong B500 hotel units) speaks one protocol. In the integration it is
+`AromelyAroMaxProtocol`; the units that hold five schedules instead of one are
+the same class with more of the same registers.
+
+The Scent Master register map was decoded from the app (version 1.0.43 is a
+WeChat mini-program shipped inside an Android wrapper: APK
+`assets/SaaA_embed/…(%page_ble%).wxapkg`, standard `0xBE` wxapkg container) and
+cross-checked against an iPhone HCI trace and a bench session with a `-TJ-`
+unit (Nov 2026, MAC `9D:ED:F1:…`, local name `YGZK-XXJ-TJ-<MAC>`).
+
+### Advertisement, PIN and device code
+
+The manufacturer-specific data starts with the unit's own MAC bytes, not with a
+company ID: the raw AD is `9D ED | F1 D5 B9 BD | 16-byte name | 6-byte PIN`.
+Scanners that split it as company ID + payload (bleak, CoreBluetooth) report
+the key `0xED9D` and the rest as payload, so the key only equals `0xED9D` on
+units whose MAC starts `9D:ED` and says nothing about the family. Detection
+uses the local name (`YGZK-XXJ-`) and the `AF30` service. On the unit tested
+the name and PIN fields are all zeros.
+
+**The PIN never reaches the device.** The app compares the typed PIN with the
+advertised value and only then opens the control page, so any BLE client can
+drive the diffuser without it. Register `0xDC` writes a *new* PIN:
+`55 10 DC 05 06 <ASCII PIN ×4> 00 00 <chk>`.
+
+### GATT
+
+Service `FFE0`, notifications on `FFE1` (handle 0x0044, CCCD 0x0045), writes on
+`FFE2` (handle 0x0042, write-without-response). MTU 185/256.
+
+### Frame
+
+```
+55 <dir> <reg> <fn> [<len> <payload…>] <chk>
+```
+
+- `dir` — `0x10` app→device, `0x11` device→app.
+- `fn` — `0x00` bare read request, `0x05` data (length + payload follow).
+- `chk` — sum of every byte after `0x55`, mod 256.
+- Frames have no terminator; one ATT write/notification is one frame.
+- The app appends two bytes after the checksum for some model markers
+  (`-DC-`/`-DCL-`: `00 00`; `-XXJV`/`-XXJ-2`: two code bytes from the
+  advertisement). Not seen on the `-TJ-` unit and not implemented.
+
+### Registers
+
+| Reg | fn 00 (read) | fn 05 (write) payload |
+|-----|--------------|------------------------|
+| `00` | — | `04 <day> <HH> <MM> <SS>` clock (binary, not BCD) |
+| `01`–`05` | — | `09 <mask> <sH sM> <eH eM> <work u16 BE> <pause u16 BE>` schedule 1–5 |
+| `06` | fan level | `01 <00 off | 01 level 1 | 02 level 2>` — Aro Max only; silent on `-TJ-` |
+| `07` | — | `01 01` session start, sent once after connect |
+| `11`–`15` | — | `01 <00 | 01>` enable flag of schedule 1–5 (`11` is the Aro Max's "power") |
+| `26` | battery | — (one byte, percent) |
+| `B0` | lamp / RGB | `01 <code>` (0 off, 1–7 colours, 255 gradient), `02 <code> <move>` |
+| `B1` | presence sensor | `06 <enabled> <work s> <pause s> …` |
+| `D1` | all five schedules | — |
+| `D2` | mode | `01 <01 performance | 02 balanced | 03 quiet>` |
+| `DA` | device name (16 bytes) | `10 <16-byte UTF-8 name>` |
+| `DB` | note (16 bytes) on `-TJ-` | `10 <16-byte UTF-8 note>` |
+| `DC` | — | `06 <PIN ×4> 00 00` |
+| `F1` | schedule 1 (Aro Max) | — |
+| `F2` | the reply `-TJ-` gives to `D1` | — |
+
+Clock payload: the weekday flag `Mon=1, Tue=2, Wed=4, Thu=8, Fri=16, Sat=32,
+Sun=64`, then local hour, minute, second as plain binary.
+
+A `-TJ-` unit does not answer `F1` (bench, 6 Dec 2026: no reply within 1.5 s,
+while `D1`, `DA` and `DB` answered in the same session), so the five-schedule
+units must be read with `D1`. Whether an Aro Max answers `D1` is not known.
+
+### Schedule record
+
+Ten bytes, both in `D1`/`F2` read-backs and (without the first) inside each
+write:
+
+```
+[0]  enabled (00/01)
+[1]  weekday mask — Mon=1, Tue=2, Wed=4, Thu=8, Fri=16, Sat=32, Sun=64
+[2]  start hour    [3] start minute
+[4]  end hour      [5] end minute
+[6:8]  work seconds  (u16 big-endian)
+[8:10] pause seconds (u16 big-endian)
+```
+
+A `D1` read (50-byte reply) is five of these back to back. On `-TJ-` firmware
+the reply arrives with register byte `F2`; both are parsed the same way.
+
+An unused schedule is not necessarily all zeros. The block read from the unit
+reported schedule 1 as `01 1F 00 00 00 00 00 00 00 00`: enabled, Monday to
+Friday, no window and no seconds, while the program was in schedule 2.
+Anything that picks "the schedule in use" must therefore look for a window and
+working seconds, not for the flag or the mask.
+
+### Connect sequence (`-TJ-` unit, from the trace)
+
+```
+55 10 D1 00 E1                              read all schedules
+55 11 F2 05 32 01 …                         50-byte schedule block
+55 10 00 05 04 40 0E 1F 32 B8               clock: Sun, 14:31:50
+55 11 00 05 04 40 0E 1F 32 B9               echo
+55 10 DB 00 EB                              read note
+55 11 DB 05 10 4E 6F 74 65 …                "Note…" (16 bytes)
+55 10 D2 00 E2                              read mode
+```
+
+Confirmed on hardware (22 Nov 2026, macOS/bleak):
+
+```
+-> 55 10 07 05 01 01 1E                  session start: no reply (fine)
+-> 55 10 00 05 04 40 0F 07 16 85         clock accepted, echoed as 55 11 … 86
+-> 55 10 D1 00 E1                        answered as 55 11 F2 05 32 … (50 bytes)
+-> 55 10 06 00 16                        no answer — this model has no level
+-> 55 10 D2 00 E2                        no answer — no mode
+-> 55 10 F1 00 01                        no answer — the Aro Max's schedule read
+-> 55 10 DA 00 EA                        16 zero bytes: the name lives in the ad
+-> 55 10 DB 00 EB                        55 11 DB 05 10 "Note" + zeros
+```
+
+Schedule writes are accepted with no PIN and without the chip-check frame:
+
+```
+-> 55 10 02 05 09 52 09 00 13 00 00 05 03 84 1A   echoed as 55 11 … 1B
+-> 55 10 12 05 01 01 29                          echoed as 55 11 … 2A
+-> 55 10 D1 00 E1                                identical 50-byte block back
+```
+
+The two writes 20 s apart in the original trace show a start-hour edit on
+schedule 2:
+
+```
+55 10 02 05 09 52 0B 00 13 00 00 05 03 84 1C   mask 52 (Tue+Fri+Sun), 11:00–19:00, 5 s / 900 s
+55 10 02 05 09 52 09 00 13 00 00 05 03 84 1A   start moved to 09:00
+```
+
+### Manual spray
+
+Neither the app nor the register table has a one-shot spray command; `0x07`
+only arms the unit. What was observed on the `-TJ-` unit, by ear:
+
+| Action | Result |
+|--------|--------|
+| record + enable written for a 2–3 minute window open right now (schedule 3) | no spray during the window |
+| record cleared and flag written `0` (restoring that schedule) | spray within about a second, both times it was tried |
+| flag written `1` then `0` on an empty schedule (the Spray Now button) | spray straight away |
+
+So the unit sprays when a schedule's enable flag is rewritten, with no
+schedule involved. The integration's **Spray Now** button writes the opposite
+of the flag of a schedule that holds no program and then the original value.
+Not established: whether a single flag write is enough, and whether rewriting
+the value a flag already has sprays. The probe (`tools/scent_master_probe.py
+--spray`, `--pulse`) was used for the bench runs.
+
+### Chip check (anti-clone)
+
+After the first reads, the app sends a frame derived from the advertised code,
+with `dir` replaced by `code[0] ^ code[1] | code[2]` and the register byte taken
+from the server-side licence config (`CONFIG_PUNISHMENT3_CMD`, `0xDA` on the
+Nov 2026 build):
+
+```
+i = code[0], s = code[1], t = code[2]
+55 <i^s|t> <check_cmd> 00 <s^t> <t> <i^s|t> 55 <i> <s> <t> <i> <s> <t> <t> FF 55 <chk>
+```
+
+For code `9D ED F1` that is
+`55 F1 DA 00 1C F1 F1 55 9D ED F1 9D ED F1 F1 FF 55 59`. The reply
+(`55 11 DA 05 10 …`) is only used by the app to decide whether it is talking to
+a genuine board — nothing in it is needed for control, so a client may skip it.
+
 ## Building Packets (Python)
 
 ```python

@@ -74,6 +74,9 @@ from .const import (
     AROMELY_REG_TIME, AROMELY_REG_SCHED_WRITE, AROMELY_REG_FAN,
     AROMELY_REG_SESSION, AROMELY_REG_POWER, AROMELY_REG_NAME,
     AROMELY_REG_LABEL, AROMELY_REG_SCHED1,
+    AROMELY_MULTI_SLOT_NAME_PREFIXES, AROMELY_SLOTS, AROMELY_REG_ENABLE_1,
+    AROMELY_REG_SCHED_BLOCK, AROMELY_REG_SCHED_ALL, AROMELY_REG_NOTE,
+    AROMELY_RECORD_SIZE, AROMELY_BLOCK_BYTES, AROMELY_DAYS,
     AI_DIFFUSER_SERVICE_UUID, AI_DIFFUSER_CHAR_UUID, AI_DIFFUSER_ADV_SERVICE_UUIDS,
     AI_DIFFUSER_CMD_STATUS, AI_DIFFUSER_CMD_GEAR, AI_DIFFUSER_CMD_CUSTOM,
     AI_DIFFUSER_CMD_HARDWARE, AI_DIFFUSER_CMD_WEEK, AI_DIFFUSER_CMD_OIL,
@@ -315,6 +318,10 @@ class BleProtocol(ABC):
     def supports_fan(self) -> bool:
         """Whether this device has a fan control."""
         return False
+
+    def supports_power(self) -> bool:
+        """Whether this device has a power switch of its own."""
+        return True
 
 
 # ---------------------------------------------------------------------------
@@ -907,12 +914,34 @@ class AromelyAroMaxProtocol(BleProtocol):
     start/end time and the work/pause durations as big-endian u16 seconds.
     Power is register 0x11, fan is register 0x06 (the device has three fan
     modes; we expose a plain on/off switch).
+
+    Units of the same firmware that carry five schedules (`YGZK-XXJ-TJ-…`,
+    the Scent Master Pro app) are the same protocol with more of the same
+    registers: the records live in 0x01..0x05 and their enable flags in
+    0x11..0x15, so register 0x11 is schedule 1's flag rather than a power
+    switch. Those units have no power or fan register that answers; the
+    class reports that through `supports_power()` / `supports_fan()` and
+    `slot_count`, decided once from the advertised name.
     """
 
     device_type = DeviceType.AROMELY_ARO_MAX
     service_uuid = AROMELY_SERVICE_UUID
     write_char_uuid = AROMELY_CHAR_WRITE_UUID
     notify_char_uuid = AROMELY_CHAR_NOTIFY_UUID
+
+    def __init__(self, name: str | None = None) -> None:
+        self.slot_count: int = (
+            AROMELY_SLOTS
+            if (name or "").upper().startswith(AROMELY_MULTI_SLOT_NAME_PREFIXES)
+            else 1
+        )
+        # Schedule the single Start/End/Work/Pause entities follow and the
+        # one edits made through them are written to (multi-schedule units).
+        self.slot: int = 1
+
+    @property
+    def multi_slot(self) -> bool:
+        return self.slot_count > 1
 
     @staticmethod
     def _frame(reg: int, payload: bytes | None) -> bytes:
@@ -953,6 +982,13 @@ class AromelyAroMaxProtocol(BleProtocol):
 
     def build_read_queries(self) -> list[bytes]:
         """Read name, label and the slot-1 schedule (incl. enabled flag)."""
+        if self.multi_slot:
+            # All five schedules in one read, then the note the app shows.
+            return [
+                self._frame(AROMELY_REG_SCHED_BLOCK, None),
+                self._frame(AROMELY_REG_NAME, None),
+                self._frame(AROMELY_REG_NOTE, None),
+            ]
         return [
             self._frame(AROMELY_REG_NAME, None),
             self._frame(AROMELY_REG_LABEL, None),
@@ -960,6 +996,8 @@ class AromelyAroMaxProtocol(BleProtocol):
         ]
 
     def build_query(self) -> bytes:
+        if self.multi_slot:
+            return self._frame(AROMELY_REG_SCHED_BLOCK, None)
         return self._frame(AROMELY_REG_SCHED1, None)
 
     # -- controls ---------------------------------------------------------
@@ -973,7 +1011,13 @@ class AromelyAroMaxProtocol(BleProtocol):
         return self._frame(AROMELY_REG_FAN, bytes([0x01 if on else 0x00]))
 
     def supports_fan(self) -> bool:
-        return True
+        # Register 0x06 never answers on the multi-schedule units.
+        return not self.multi_slot
+
+    def supports_power(self) -> bool:
+        # There, 0x11 is schedule 1's enable flag, and writing it runs a
+        # spray cycle: a "power" switch on it would fire the diffuser.
+        return not self.multi_slot
 
     def build_schedule(
         self,
@@ -993,6 +1037,39 @@ class AromelyAroMaxProtocol(BleProtocol):
         ])
         return self._frame(AROMELY_REG_SCHED_WRITE, payload)
 
+    # -- multi-schedule units ---------------------------------------------
+
+    def build_slot_frame(self, slot: int, timer: "ScentTechTimer") -> bytes:
+        """Write one schedule record (registers 0x01..0x05).
+
+        The record carries no enable flag; that is `build_slot_enable`.
+        """
+        work = max(0, min(0xFFFF, int(timer.run_seconds)))
+        pause = max(0, min(0xFFFF, int(timer.pause_seconds)))
+        start, stop = timer.start_minute, timer.stop_minute
+        payload = bytes([
+            timer.weekdays & 0x7F,
+            (start // 60) & 0xFF, (start % 60) & 0xFF,
+            (stop // 60) & 0xFF, (stop % 60) & 0xFF,
+            (work >> 8) & 0xFF, work & 0xFF,
+            (pause >> 8) & 0xFF, pause & 0xFF,
+        ])
+        index = max(1, min(AROMELY_SLOTS, int(slot)))
+        return self._frame(AROMELY_REG_SCHED_WRITE + index - 1, payload)
+
+    def build_slot_enable(self, slot: int, on: bool) -> bytes:
+        """Set the enable flag of one schedule (registers 0x11..0x15)."""
+        index = max(1, min(AROMELY_SLOTS, int(slot)))
+        return self._frame(AROMELY_REG_ENABLE_1 + index - 1, bytes([0x01 if on else 0x00]))
+
+    @staticmethod
+    def programmed(timer: "ScentTechTimer") -> bool:
+        """A schedule that holds a program: working seconds and a window.
+
+        Not the day mask: an unused slot can carry one (`01 1F 00 …`).
+        """
+        return bool(timer.run_seconds) and bool(timer.start_minute or timer.stop_minute)
+
     # -- parsing ----------------------------------------------------------
 
     def parse_notification(self, data: bytes) -> dict:
@@ -1007,6 +1084,9 @@ class AromelyAroMaxProtocol(BleProtocol):
         reg = data[2]
         length = data[4]
         payload = data[5:5 + length]
+
+        if self.multi_slot:
+            return self._parse_multi(reg, payload)
 
         if reg == AROMELY_REG_NAME:
             name = payload.lstrip(b"\x00").decode("utf-8", "replace").strip()
@@ -1024,6 +1104,73 @@ class AromelyAroMaxProtocol(BleProtocol):
         elif reg in (AROMELY_REG_SCHED1, AROMELY_REG_SCHED_WRITE):
             self._parse_schedule(reg, payload, result)
         return result
+
+    def _parse_multi(self, reg: int, payload: bytes) -> dict:
+        """Replies of a multi-schedule unit.
+
+        Only the five-record block and the text registers carry state here.
+        The write echoes (registers 0x01..0x05 and 0x11..0x15) say nothing
+        about what was stored, so they are ignored: a write is confirmed by
+        reading the block back.
+        """
+        result: dict = {}
+        if reg in (AROMELY_REG_SCHED_BLOCK, AROMELY_REG_SCHED_ALL):
+            if len(payload) >= AROMELY_BLOCK_BYTES:
+                self._parse_block(payload, result)
+        elif reg == AROMELY_REG_NAME:
+            name = payload.strip(b"\x00 ").decode("utf-8", "replace").strip()
+            if name:
+                result["device_name"] = name
+        elif reg == AROMELY_REG_NOTE:
+            note = payload.strip(b"\x00 ").decode("utf-8", "replace").strip()
+            if note:
+                result["device_label"] = note
+        return result
+
+    def _parse_block(self, payload: bytes, result: dict) -> None:
+        """50 bytes: five `enabled + 9-byte record` groups.
+
+        The single Start/End/Work/Pause entities follow the first schedule
+        that is enabled and holds a program, else the first one that holds a
+        program, else schedule 1. A unit reports an unused schedule as
+        enabled with an empty record and sometimes a day mask, so neither the
+        flag nor the mask says a schedule is in use.
+        """
+        slots: dict[int, ScentTechTimer] = {}
+        for position in range(1, AROMELY_SLOTS + 1):
+            group = payload[(position - 1) * AROMELY_RECORD_SIZE:position * AROMELY_RECORD_SIZE]
+            if len(group) != AROMELY_RECORD_SIZE:
+                continue
+            slots[position] = ScentTechTimer(
+                enabled=group[0] == 0x01,
+                serial=position,
+                weekdays=group[1] & 0x7F,
+                start_minute=min(group[2] * 60 + group[3], 1439),
+                stop_minute=min(group[4] * 60 + group[5], 1439),
+                run_seconds=(group[6] << 8) | group[7],
+                pause_seconds=(group[8] << 8) | group[9],
+                timer_id=position,
+            )
+        result["timer_slots"] = slots
+        active = (
+            next((t for t in slots.values() if t.enabled and self.programmed(t)), None)
+            or next((t for t in slots.values() if self.programmed(t)), None)
+            or slots.get(1)
+        )
+        if active is None:
+            return
+        self.slot = active.serial
+        result["schedule_enabled"] = active.enabled
+        # No power register on these units: whether the schedule in use is
+        # enabled is the closest thing to a status the firmware reports.
+        result["phase"] = "idle" if active.enabled else "off"
+        result["weekday_mask"] = active.weekdays
+        result["start_hour"], result["start_minute"] = divmod(active.start_minute, 60)
+        result["end_hour"], result["end_minute"] = divmod(active.stop_minute, 60)
+        if 0 < active.run_seconds <= 0xFFFF:
+            result["work_seconds"] = active.run_seconds
+        if 0 < active.pause_seconds <= 0xFFFF:
+            result["pause_seconds"] = active.pause_seconds
 
     @staticmethod
     def _parse_schedule(reg: int, payload: bytes, result: dict) -> None:
@@ -3718,7 +3865,7 @@ def get_protocol(
     elif device_type == DeviceType.SCENT_MARKETING_GW_XOR:
         return ScentMarketingGwXorProtocol(mac=mac, tuya_dp_mode=tuya)
     elif device_type == DeviceType.AROMELY_ARO_MAX:
-        return AromelyAroMaxProtocol()
+        return AromelyAroMaxProtocol(name)
     elif device_type == DeviceType.SCENT_TECH:
         return ScentTechProtocol()
     elif device_type == DeviceType.AI_DIFFUSER:

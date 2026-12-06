@@ -66,6 +66,8 @@ async def async_setup_entry(
     if device.device_type == DeviceType.AI_DIFFUSER:
         entities.append(AiDiffuserOilLevelNumber(device, entry))
         entities.append(AiDiffuserOilRateNumber(device, entry))
+    # ...and the same for the schedules of an Aromely multi-schedule unit.
+    if device.device_type in (DeviceType.AI_DIFFUSER, DeviceType.AROMELY_ARO_MAX):
         entities.extend(
             ScentTechTimerDuration(device, slot, field)
             for slot in timer_slots_for(device)

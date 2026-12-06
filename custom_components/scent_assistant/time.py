@@ -38,8 +38,10 @@ async def async_setup_entry(
         DiffuserStartTime(device, entry),
         DiffuserEndTime(device, entry),
     ]
-    # AI-Diffuser: the window of the slot in use, plus all six slots.
-    if device.device_type == DeviceType.AI_DIFFUSER:
+    # AI-Diffuser: the window of the slot in use, plus all six slots; the
+    # same for an Aromely multi-schedule unit (timer_slots_for is empty for
+    # the single-schedule ones).
+    if device.device_type in (DeviceType.AI_DIFFUSER, DeviceType.AROMELY_ARO_MAX):
         entities.extend(
             ScentTechTimerTime(device, slot, field)
             for slot in timer_slots_for(device)
