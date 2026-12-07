@@ -165,6 +165,7 @@ class ScentDiffuserDevice:
         self._ble_lock = asyncio.Lock()
         self._shutting_down = False
         self._ble_disconnect_task: asyncio.Task | None = None
+        self._ble_idle_teardown: asyncio.Task | None = None
         self._ble_has_synced_time = False
         # NACK replies by sub-command, stamped with a running count so
         # each write only sees the NACKs that arrived after it started —
@@ -644,13 +645,8 @@ class ScentDiffuserDevice:
         if not self._ble_address or self._shutting_down:
             return False
 
-        # Never cancel a teardown already holding the lock. Wait for it before
-        # reusing/replacing its client, even if is_connected is still true.
-        if (
-            not self._ble_lock.locked()
-            and self._ble_disconnect_task and not self._ble_disconnect_task.done()
-        ):
-            self._ble_disconnect_task.cancel()
+        # Cancel only the idle timer, never its in-progress teardown.
+        self._cancel_pending_idle_disconnect()
 
         if (
             not self._ble_lock.locked()
@@ -1078,19 +1074,28 @@ class ScentDiffuserDevice:
         age = max(0, time.monotonic() - info.time)
         return f" (last advertisement {age:.0f} s ago via {info.source}, RSSI {info.rssi} dBm)"
 
+    def _cancel_pending_idle_disconnect(self) -> None:
+        task = self._ble_disconnect_task
+        if task is not None and task is not self._ble_idle_teardown:
+            if not task.done() and not task.cancelling():
+                task.cancel()
+
     def _schedule_disconnect(self) -> None:
         """Schedule BLE disconnect after idle period."""
-        if self._shutting_down:
+        if self._shutting_down or self._ble_idle_teardown is not None:
             return
-        if self._ble_disconnect_task and not self._ble_disconnect_task.done():
-            self._ble_disconnect_task.cancel()
+        self._cancel_pending_idle_disconnect()
         self._ble_disconnect_task = asyncio.ensure_future(self._delayed_disconnect())
 
     async def _delayed_disconnect(self) -> None:
         """Disconnect BLE after idle timeout."""
         await asyncio.sleep(BLE_IDLE_DISCONNECT_SECONDS)
         async with self._ble_lock:
-            await self._teardown_ble_client(reason="idle")
+            self._ble_idle_teardown = asyncio.current_task()
+            try:
+                await self._teardown_ble_client(reason="idle")
+            finally:
+                self._ble_idle_teardown = None
 
     async def _teardown_ble_client(self, *, reason: str = "error") -> None:
         """Cleanly release the BLE client.
@@ -3252,7 +3257,7 @@ class ScentDiffuserDevice:
             self._momentary_task, self._ble_disconnect_task,
         ) if task is not None and task is not asyncio.current_task()]
         for task in tasks:
-            if not task.done() and not task.cancelling():
+            if task is not self._ble_idle_teardown and not task.done() and not task.cancelling():
                 task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)

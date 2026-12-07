@@ -121,3 +121,45 @@ class BleLifecycleTests(unittest.IsolatedAsyncioTestCase):
         peer.disconnect.assert_awaited_once()
         self.assertIsNone(device._ble_client)
         self.assertFalse(device._ble_lock.locked())
+
+    async def test_unload_waits_for_idle_disconnect_already_in_progress(self):
+        for family in (MODULES.const.DeviceType.AROMA_LINK,
+                       MODULES.const.DeviceType.SCENT_MARKETING_AK):
+            with self.subTest(family=family):
+                device, peer = self.device(family), self.peer()
+                self.bind(device, peer)
+                entered, release = asyncio.Event(), asyncio.Event()
+
+                async def disconnect():
+                    entered.set()
+                    await release.wait()
+                    peer.is_connected = False
+
+                peer.disconnect.side_effect = disconnect
+                with patch.object(MODULES.device, 'BLE_IDLE_DISCONNECT_SECONDS', 0):
+                    async with asyncio.timeout(2), asyncio.TaskGroup() as group:
+                        idle = group.create_task(device._delayed_disconnect())
+                        device._ble_disconnect_task = idle
+                        await entered.wait()
+                        shutdown = group.create_task(device.async_shutdown())
+                        await asyncio.sleep(0)
+                        try:
+                            self.assertFalse(shutdown.done())
+                            self.assertEqual(idle.cancelling(), 0)
+                        finally:
+                            release.set()
+                self.assertFalse(peer.is_connected)
+                peer.disconnect.assert_awaited_once()
+                self.assertIsNone(device._ble_client)
+
+    async def test_shutdown_cancels_pending_idle_delay(self):
+        device, peer = self.device(MODULES.const.DeviceType.SCENT_MARKETING_AK), self.peer()
+        self.bind(device, peer)
+        with patch.object(MODULES.device, 'BLE_IDLE_DISCONNECT_SECONDS', 60):
+            device._schedule_disconnect()
+            pending = device._ble_disconnect_task
+            await asyncio.sleep(0)
+            await asyncio.wait_for(device.async_shutdown(), 2)
+        self.assertTrue(pending.cancelled())
+        peer.disconnect.assert_awaited_once()
+        self.assertFalse(peer.is_connected)
