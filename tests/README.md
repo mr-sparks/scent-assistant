@@ -37,6 +37,25 @@ post-write settle delay are real asyncio operations. These tests do not prove
 HA service dispatch, translations, BLE/proxy behavior, firmware timing or a
 physical device write. No live credentials, logs or captures are used.
 
+## Aroma-Link timed Diffuse Now stop
+
+The BLE-only Aroma-Link path sends its original power-off command and one
+status request (`52 0A`) after the write succeeds. A checksum-valid all-work
+status notification with a canonical binary Off received on the subscribed
+link within the three-second read window confirms Off. Acknowledgments,
+unrelated packets, bare payloads, cached or estimated state, disconnected
+links, and silence do not. The protocol carries no query correlation ID;
+the report's arrival is scoped to the read window, not claimed as a reply
+identified by the firmware. No additional periodic poll or automatic
+power-off retry is introduced.
+
+The offline cases exercise framed and fragmented confirmation, On
+and silence, cancellation, missing or replaced subscription, other-family
+and cloud compatibility, and overlap with a periodic refresh. Hardware
+acceptance still needs supervised timed stops on both Aroma-Link units to
+verify the report follows the write and fits within the bounded read window.
+A firmware report is not proof of physical shutdown or electrical isolation.
+
 ## Home Assistant tests (`tests/ha/`)
 
 The tests above load single modules against stubs. `tests/ha/` runs the
