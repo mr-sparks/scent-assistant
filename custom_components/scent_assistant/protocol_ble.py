@@ -12,7 +12,6 @@ from .const import (
     SERVICE_UUID, CHAR_WRITE_UUID, CHAR_NOTIFY_UUID,
     SCENTIMENT_SERVICE_UUID, SCENTIMENT_CHAR_WRITE_UUID, SCENTIMENT_CHAR_NOTIFY_UUID,
     SCENTIMENT_CHARGE_STATES, SCENTIMENT_BATTERY_FULL_CODE,
-    AROMELY_AF30_EXCLUDED_NAME_PREFIXES,
     SM_AK_SERVICE_UUID, SM_AK_CHAR_UUID,
     SM_AK_CMD_QUERY_INFO, SM_AK_CMD_PROBE, SM_AK_CMD_QUERY_DEVICE_TYPE,
     SM_AK_CMD_TIME_SYNC, SM_AK_CMD_DEVICE_NAME, SM_AK_CMD_DEVICE_LABEL,
@@ -53,7 +52,6 @@ from .const import (
     SM_GW_TASK_LEN, SM_GW_GRADE_CUSTOM, SM_GW_TASK_TRAILER,
     SM_GW_GEAR_LEN, SM_GW_GEAR_DEFAULT_LIMITS,
     AROMELY_SERVICE_UUID, AROMELY_CHAR_WRITE_UUID, AROMELY_CHAR_NOTIFY_UUID,
-    AROMELY_ADV_SERVICE_UUID,
     SCENT_TECH_SERVICE_UUID, SCENT_TECH_CHAR_UUID,
     SCENT_TECH_HEADER, SCENT_TECH_TRAILER,
     SCENT_TECH_CMD_TIME_SYNC, SCENT_TECH_CMD_CONTROL,
@@ -4126,27 +4124,19 @@ def _detect_aft_aroma(advertisement_data) -> bool:
 
 
 def _detect_aromely(advertisement_data) -> bool:
-    """Match an Aromely Aro Max from its advertisement.
+    """Match an Aromely Aro Max from its manufacturer-data marker.
 
-    The unit advertises the AF30 service UUID and carries the ASCII
-    "AroMax" / "Diffuser" in its manufacturer data, while the local name
-    is a per-unit serial — so neither name prefix nor a Scent-Marketing
-    style manufacturer-ID match works here.
+    AF30 is also advertised by unrelated devices, so it is not sufficient
+    for classification. Aro Max units carry "AroMax" / "DiffuserAro" in
+    manufacturer data; their local name may be a per-unit serial.
     """
     if advertisement_data is None:
         return False
     mfr_data = getattr(advertisement_data, "manufacturer_data", None) or {}
-    for payload in mfr_data.values():
-        if b"AroMax" in payload or b"DiffuserAro" in payload:
-            return True
-    name = (getattr(advertisement_data, "local_name", None) or "").upper()
-    if name.startswith(AROMELY_AF30_EXCLUDED_NAME_PREFIXES):
-        return False
-    uuids = getattr(advertisement_data, "service_uuids", None) or []
-    for u in uuids:
-        if str(u).lower() == AROMELY_ADV_SERVICE_UUID or str(u).lower().startswith("0000af30"):
-            return True
-    return False
+    return any(
+        b"AroMax" in payload or b"DiffuserAro" in payload
+        for payload in mfr_data.values()
+    )
 
 
 _WRITABLE = frozenset({"write", "write-without-response"})

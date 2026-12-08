@@ -57,12 +57,8 @@ SM_AK_CHAR_UUID = "0000fff6-0000-1000-8000-00805f9b34fb"
 AROMELY_SERVICE_UUID = "0000ffe0-0000-1000-8000-00805f9b34fb"
 AROMELY_CHAR_WRITE_UUID = "0000ffe2-0000-1000-8000-00805f9b34fb"
 AROMELY_CHAR_NOTIFY_UUID = "0000ffe1-0000-1000-8000-00805f9b34fb"
-AROMELY_ADV_SERVICE_UUID = "0000af30-0000-1000-8000-00805f9b34fb"
-# Other products that advertise AF30 too: Hi-Link HLK-LD2450 mmWave radars
-# (on by default in every Everything Presence Lite, #56). An AF30-only
-# match is rejected for these local-name prefixes; the "AroMax" marker in
-# the manufacturer data still wins.
-AROMELY_AF30_EXCLUDED_NAME_PREFIXES = ("HLK-",)
+# AF30 is shared with unrelated products, so it only triggers discovery;
+# protocol_ble requires the Aromely marker in manufacturer data to classify.
 
 # AI-Diffuser app (com.lm.aidiffuser, Guangzhou Lanmei). Telink SoC; the app
 # writes and subscribes on the same "SPP" characteristic 2b10 of service

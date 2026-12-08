@@ -25,11 +25,23 @@ class AromelyDetectionTest(unittest.TestCase):
                          DeviceType.AROMELY_ARO_MAX)
         self.assertEqual(detect(name, None), DeviceType.AROMELY_ARO_MAX)
 
-    def test_aro_max_af30_still_detected(self):
+    def test_aro_max_af30_and_manufacturer_marker_detected(self):
         self.assertEqual(
             detect("A1B2C3", adv(local_name="A1B2C3", service_uuids=[
-                "0000af30-0000-1000-8000-00805f9b34fb"])),
+                "0000af30-0000-1000-8000-00805f9b34fb"],
+                manufacturer_data={0: b"DiffuserAroMax"})),
             DeviceType.AROMELY_ARO_MAX)
+
+    def test_af30_without_aromely_marker_is_not_matched(self):
+        name = "D30"
+        self.assertIsNone(detect(name, adv(
+            local_name=name,
+            manufacturer_data={0: bytes.fromhex("E780000F5CF0")},
+            service_uuids=[
+                "0000af30-0000-1000-8000-00805f9b34fb",
+                "00001812-0000-1000-8000-00805f9b34fb",
+            ],
+        )))
 
     def test_unrelated_ygzk_prefix_not_matched(self):
         self.assertIsNone(detect("YGZK-LAMP-1", adv(local_name="YGZK-LAMP-1")))
