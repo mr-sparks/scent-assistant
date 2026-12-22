@@ -51,6 +51,8 @@ async def async_setup_entry(
     ]
     if device.device_type == DeviceType.SCENT_MARKETING_AK:
         entities.append(ScentMarketingIntensityNumber(device, entry))
+        if device.ak_cy_variant:
+            entities.append(AiDiffuserOilLevelNumber(device, entry))
     if device.device_type == DeviceType.AROMA_LINK:
         entities.append(MomentaryDurationNumber(device, entry))
         add_when_present(
@@ -107,6 +109,20 @@ class WorkDurationNumber(NumberEntity):
         self.async_write_ha_state()
 
     @property
+    def native_min_value(self) -> float:
+        limits = self._device.ak_limits
+        return limits.work[0] if limits else self._attr_native_min_value
+
+    @property
+    def native_max_value(self) -> float:
+        limits = self._device.ak_limits
+        return limits.work[1] if limits else self._attr_native_max_value
+
+    @property
+    def native_step(self) -> float:
+        return 1 if self._device.ak_limits else self._attr_native_step
+
+    @property
     def native_value(self) -> float | None:
         if not self._device.schedule_durations_read:
             return None
@@ -144,6 +160,20 @@ class PauseDurationNumber(NumberEntity):
         if self.hass is None:
             return
         self.async_write_ha_state()
+
+    @property
+    def native_min_value(self) -> float:
+        limits = self._device.ak_limits
+        return limits.pause[0] if limits else self._attr_native_min_value
+
+    @property
+    def native_max_value(self) -> float:
+        limits = self._device.ak_limits
+        return limits.pause[1] if limits else self._attr_native_max_value
+
+    @property
+    def native_step(self) -> float:
+        return 1 if self._device.ak_limits else self._attr_native_step
 
     @property
     def native_value(self) -> float | None:
@@ -268,7 +298,8 @@ class ScentMarketingIntensityNumber(NumberEntity):
     """Spray intensity for Scent Marketing AK devices.
 
     Range goes up to 20 (V3 firmware ceiling); V2 devices accept 0-10 and
-    the device manager clamps on send. Intensity isn't a standalone BLE
+    the device manager clamps on send. A unit that reports how many levels
+    it has gets exactly those. Intensity isn't a standalone BLE
     write — it's the LL field in the AK schedule frame — so changing this
     re-applies the current schedule with the new level.
     """
@@ -293,6 +324,15 @@ class ScentMarketingIntensityNumber(NumberEntity):
         if self.hass is None:
             return
         self.async_write_ha_state()
+
+    @property
+    def native_min_value(self) -> float:
+        return 1 if self._device.ak_limits else self._attr_native_min_value
+
+    @property
+    def native_max_value(self) -> float:
+        limits = self._device.ak_limits
+        return limits.levels if limits else self._attr_native_max_value
 
     @property
     def native_value(self) -> float | None:
@@ -388,9 +428,9 @@ class ScentTechTimerDuration(ScentTechTimerEntity, NumberEntity):
 
 
 class AiDiffuserOilLevelNumber(NumberEntity):
-    """Oil in the bottle (mL), set after a refill (AI-Diffuser).
+    """Oil in the bottle (mL), set after a refill (AI-Diffuser, AK CY).
 
-    Writes the unit's Oil Set (00 19). The unit counts down from it and
+    AI-Diffuser: writes Oil Set (00 19). The unit counts down from it and
     returns to it after a power cycle; the integration restores its own
     tracked level when that happens (see ScentDiffuserDevice._ai_oil_guard).
     """

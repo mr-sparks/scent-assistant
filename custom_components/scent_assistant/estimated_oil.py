@@ -326,7 +326,7 @@ class OilEstimator:
             work_seconds=work,
             pause_seconds=pause,
             full_duty_consumption_mlh=self.full_duty_mlh,
-            weekday_mask=state.weekday_mask,
+            weekday_mask=self.device.schedule_weekday_mask,
             week_slots=week_slots,
         )
 

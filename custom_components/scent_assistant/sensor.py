@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+from datetime import timedelta
 
 from homeassistant.components.sensor import (
     SensorDeviceClass,
@@ -18,6 +19,9 @@ from .const import DOMAIN, SCENTIMENT_CHARGE_STATES, DeviceType
 from .device import ScentDiffuserDevice
 
 _LOGGER = logging.getLogger(__name__)
+
+# Only entities with should_poll are evaluated on this timer (AK CY status).
+SCAN_INTERVAL = timedelta(minutes=1)
 
 SCENT_MARKETING_TYPES = {
     DeviceType.SCENT_MARKETING_AK,
@@ -37,7 +41,8 @@ async def async_setup_entry(
     device: ScentDiffuserDevice = hass.data[DOMAIN][entry.entry_id]
 
     entities: list[SensorEntity] = [
-        DiffuserStatusSensor(device, entry),
+        AkCyStatusSensor(device, entry) if device.ak_cy_variant
+        else DiffuserStatusSensor(device, entry),
         DiffuserConnectionSensor(device, entry),
     ]
     if device.device_type == DeviceType.SCENTIMENT:
@@ -148,6 +153,35 @@ class DiffuserStatusSensor(SensorEntity):
     @property
     def available(self) -> bool:
         return self._device.available
+
+
+class AkCyStatusSensor(DiffuserStatusSensor):
+    """Whether a CY unit is running its spray cycle right now.
+
+    It follows the clock between two reads (see `cy_status`), so it is
+    evaluated once a minute; that involves no Bluetooth.
+    """
+
+    _attr_device_class = SensorDeviceClass.ENUM
+    _attr_options = ["off", "idle", "running"]
+    _attr_should_poll = True
+
+    async def async_update(self) -> None:
+        """Nothing to fetch: writing the state re-evaluates it."""
+
+    @property
+    def native_value(self) -> str | None:
+        return self._device.cy_status
+
+    @property
+    def extra_state_attributes(self) -> dict:
+        # What the unit runs with; in Level mode that is its own table.
+        durations = self._device.active_durations or (None, None)
+        return {
+            **super().extra_state_attributes,
+            "work_seconds": durations[0],
+            "pause_seconds": durations[1],
+        }
 
 
 class DiffuserBatterySensor(SensorEntity):

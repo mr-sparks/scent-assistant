@@ -1,10 +1,14 @@
 """Device traffic and discovery inside a real Home Assistant core."""
 import asyncio
+from datetime import timedelta
+from unittest.mock import patch
 
 from bleak.backends.device import BLEDevice
 from bleak.backends.scanner import AdvertisementData
 from homeassistant.components.bluetooth import BluetoothServiceInfoBleak
 from homeassistant.core import HomeAssistant
+from homeassistant.util import dt as dt_util
+from pytest_homeassistant_custom_component.common import async_fire_time_changed
 
 from custom_components.scent_assistant.const import DOMAIN, DeviceType
 from custom_components.scent_assistant.diagnostics import async_get_config_entry_diagnostics
@@ -31,8 +35,26 @@ async def discover(hass, info):
     )
 
 
-async def test_cy_power_and_program_reach_the_switches(hass: HomeAssistant):
+HEARD = patch(
+    "custom_components.scent_assistant.bluetooth.async_address_present", return_value=True,
+)
+
+
+async def link_idle(hass):
+    """The entry is set up again once the link of the first login is closed."""
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=16))
+    await hass.async_block_till_done()
+
+
+@HEARD
+async def test_cy_power_and_program_reach_the_switches(_heard, hass: HomeAssistant):
     entry = await setup(hass, make_entry(DeviceType.SCENT_MARKETING_AK, 60))
+    # The first login sets the entry up again as a CY unit.
+    hass.data[DOMAIN][entry.entry_id]._on_ble_notification(
+        0, bytearray.fromhex("8F" + b"CY_V3.0OK01".hex())
+    )
+    hass.data[DOMAIN][entry.entry_id]._on_ble_notification(0, bytearray.fromhex("4D00FF"))
+    await link_idle(hass)
     device = hass.data[DOMAIN][entry.entry_id]
     feed = lambda hexstr: device._on_ble_notification(0, bytearray.fromhex(hexstr))
     feed("8F" + b"CY_V3.0OK01".hex())
@@ -103,18 +125,19 @@ async def test_unknown_device_is_not_offered(hass: HomeAssistant):
     assert result["type"] == "abort", result
 
 
-async def test_cy_units_lose_lock_and_lamp_for_good(hass: HomeAssistant):
+@HEARD
+async def test_cy_units_lose_lock_and_lamp_for_good(_heard, hass: HomeAssistant):
     entry = await setup(hass, make_entry(DeviceType.SCENT_MARKETING_AK, 62))
     device = hass.data[DOMAIN][entry.entry_id]
     assert hass.states.get("switch.test_scent_marketing_ak_child_lock") is not None
     assert hass.states.get("switch.test_scent_marketing_ak_lamp") is not None
     device._on_ble_notification(0, bytearray.fromhex("8F" + b"CY_V3.0OK01".hex()))
     device._on_ble_notification(0, bytearray.fromhex("4D01FF"))
-    await hass.async_block_till_done()
+    await link_idle(hass)
     assert hass.states.get("switch.test_scent_marketing_ak_child_lock") is None
     assert hass.states.get("switch.test_scent_marketing_ak_lamp") is None
     assert entry.data["ak_cy"] is True
-    assert hass.states.get("switch.test_scent_marketing_ak_power").state == "on"
+    assert hass.states.get("switch.test_scent_marketing_ak_power") is not None
 
     assert await hass.config_entries.async_reload(entry.entry_id)
     await hass.async_block_till_done()

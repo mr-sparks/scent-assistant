@@ -440,6 +440,29 @@ used by the integration.
 
 ---
 
+## Scent Marketing — AK family, CY firmware
+
+Verified on a Home Luxury Scents HLS-450+ (login reply `8F "CY_V3.0HL01" …`).
+The unit pushes its whole state once per connection, after the login and the
+`21` time sync, and answers a write with the GATT acknowledgement only.
+
+| Frame | Meaning |
+|---|---|
+| `46 <levels> <work min> <work max> <pause min> <pause max> 01 00` | Accepted range, u16-be seconds. HLS450+ `46 04 0003 000F 002D 0384 01 00`, A305M `46 14 0005 01F4 0005 01F4 01 00`. Values outside it are stored without complaint |
+| `4A 01 02 <fan> <run> <slot> <en> <hh mm> <hh mm> <days> <mode> <level> <work> <pause>` | Schedule slot. `run` ≠ 0: running now. `en` bit 1: enabled. `days` bit 0 = Sunday. `mode` 01 custom, 00 level |
+| `43` | End of the slot frames |
+| `47 …` | Work/pause per level, u16-be pairs. HLS450+: 15/210, 15/100, 15/65, 15/45 |
+| `4B 00 <max> <current>` | Oil in ml, u16-be. Written with `2B 00 <max> <current>` after a refill |
+| `50 01 <ml/h × 100> <days> <last set>` | u16-be each. The last field is the level of the last refill, not the current one |
+| `4D <power>` | Power |
+| `4E <u24>` | Seconds sprayed so far (HLS450+; grew by 270 where the schedule gives 262) |
+
+`2A` + the bytes of a `4A` frame from offset 1 on writes a slot, with `run` = 0.
+On the HLS450+ `fan` = 02 stops the unit while Power and the slot stay on; 01 is
+its normal value.
+
+---
+
 ## Scent Marketing — GW family (EE01 service, framed DP protocol)
 
 Detected by manufacturer ID `0x460C` / `0xF001` (WiFi/cellular variants lead

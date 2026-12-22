@@ -9,8 +9,9 @@ import voluptuous as vol
 from homeassistant.components import bluetooth
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, ServiceCall, callback
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
-from homeassistant.helpers.event import async_track_time_interval
+from homeassistant.helpers.event import async_call_later, async_track_time_interval
 import homeassistant.helpers.config_validation as cv
 import homeassistant.helpers.entity_registry as er
 
@@ -25,6 +26,7 @@ from .const import (
     CONF_CONNECTION_MODE,
     CONF_AFT_PIN,
     CONF_AFT_SLOT,
+    CONF_AK_CY,
     CONF_OIL_ESTIMATION_ENABLED,
     CONF_OIL_BOTTLE_CAPACITY_ML,
     CONF_OIL_FULL_DUTY_MLH,
@@ -32,7 +34,7 @@ from .const import (
     OIL_ESTIMATE_TYPES,
     CONF_MOMENTARY_SECONDS,
     CONF_REFRESH_INTERVAL,
-    BLE_REFRESH_INTERVAL_SECONDS,
+    refresh_interval_range,
     BLE_REFRESH_INTERVAL_MIN_SECONDS,
     BLE_INITIAL_REFRESH_RETRY_SECONDS,
     CLOUD_POLL_INTERVAL_SECONDS,
@@ -40,7 +42,7 @@ from .const import (
     WEEKDAY_FRI, WEEKDAY_SAT, WEEKDAY_SUN,
     DeviceType,
 )
-from .device import ScentDiffuserDevice
+from .device import BLE_IDLE_DISCONNECT_SECONDS, ScentDiffuserDevice
 from .estimated_oil import OIL_ESTIMATION_INTERVAL, OilEstimator
 from .protocol_ble import ScheduleSlot, ScheduleSetup, detect_device_type
 from .protocol_cloud import AromaLinkCloudClient
@@ -76,7 +78,7 @@ SET_SCHEDULE_SCHEMA = vol.Schema({
     vol.Optional("start_time"): cv.time,
     vol.Optional("end_time"): cv.time,
     vol.Optional("work_seconds"): vol.All(
-        vol.Coerce(int), vol.Range(min=5, max=600),
+        vol.Coerce(int), vol.Range(min=1, max=600),
     ),
     vol.Optional("pause_seconds"): vol.All(
         vol.Coerce(int), vol.Range(min=5, max=3600),
@@ -84,6 +86,9 @@ SET_SCHEDULE_SCHEMA = vol.Schema({
     vol.Optional("enabled"): cv.boolean,
     vol.Optional("entity_id"): cv.string,
 })
+
+# Shortest spray for units that don't report their own limits.
+SET_SCHEDULE_MIN_WORK_SECONDS = 5
 
 # Omitted set_schedule fields on Tuya, Scent Marketing and Aromely.
 SET_SCHEDULE_DEFAULTS = {
@@ -94,12 +99,22 @@ SET_SCHEDULE_DEFAULTS = {
     "enabled": True,
 }
 
+# A Scent Marketing AK unit with CY firmware keeps what the call leaves out.
+SET_SCHEDULE_KEEP = {
+    "start_time": (None, None),
+    "end_time": (None, None),
+    "work_seconds": None,
+    "pause_seconds": None,
+    "enabled": None,
+}
+
 SET_SCHEDULE_UNSUPPORTED = {DeviceType.SCENT_TECH, DeviceType.SCENTIMENT, DeviceType.AROMASOUND}
 
 
 def _refresh_interval(entry: ConfigEntry) -> int:
     """Return the timed BLE refresh interval saved in the entry options."""
-    interval = entry.options.get(CONF_REFRESH_INTERVAL, BLE_REFRESH_INTERVAL_SECONDS)
+    default, _ = refresh_interval_range(entry.data)
+    interval = entry.options.get(CONF_REFRESH_INTERVAL, default)
     return max(BLE_REFRESH_INTERVAL_MIN_SECONDS, int(interval))
 
 
@@ -158,6 +173,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         entry_id=entry.entry_id,
         aft_pin=entry.data.get(CONF_AFT_PIN),
         aft_slot=entry.data.get(CONF_AFT_SLOT),
+        ak_cy=bool(entry.data.get(CONF_AK_CY)),
     )
 
     # AFT Aroma: keep the managed schedule slot fixed once chosen (#48), so
@@ -175,8 +191,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     device.momentary_seconds = entry.options.get(
         CONF_MOMENTARY_SECONDS, device.momentary_seconds
     )
-    if device.supports_periodic_refresh:
-        device.refresh_interval = _refresh_interval(entry)
 
     # AI-Diffuser: the oil level HA tracked before a restart (no-op otherwise).
     await device.async_load_ai_oil()
@@ -186,6 +200,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         await device.async_setup()
     except Exception as err:
         _LOGGER.warning("Initial state query failed, will retry on first command: %s", err)
+
+    if ble_address and device_type == DeviceType.SCENT_MARKETING_AK:
+        _setup_ak_variant(hass, entry, device)
+    if device.supports_periodic_refresh:
+        device.refresh_interval = _refresh_interval(entry)
 
     hass.data[DOMAIN][entry.entry_id] = device
 
@@ -257,7 +276,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         device._unsub_ble_refresh = async_track_time_interval(
             hass,
             _periodic_ble_refresh,
-            timedelta(seconds=device.refresh_interval),
+            timedelta(seconds=device.refresh_tick),
         )
 
         async def _options_updated(hass: HomeAssistant, entry: ConfigEntry) -> None:
@@ -272,7 +291,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             device._unsub_ble_refresh = async_track_time_interval(
                 hass,
                 _periodic_ble_refresh,
-                timedelta(seconds=interval),
+                timedelta(seconds=device.refresh_tick),
             )
 
         entry.async_on_unload(entry.add_update_listener(_options_updated))
@@ -322,6 +341,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     len(writable),
                 )
 
+            errors: list[HomeAssistantError] = []
             for dev in targets:
                 if dev.device_type in SET_SCHEDULE_UNSUPPORTED:
                     _LOGGER.warning(
@@ -329,7 +349,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                         dev.name,
                     )
                     continue
-                if dev.device_type != DeviceType.AROMA_LINK:
+                # Logs in if need be: what an omitted field means depends on it.
+                if await dev.is_ak_cy():
+                    data = {**SET_SCHEDULE_KEEP, **given}
+                elif given.get("work_seconds", SET_SCHEDULE_MIN_WORK_SECONDS) < SET_SCHEDULE_MIN_WORK_SECONDS:
+                    errors.append(ServiceValidationError(
+                        f"Work duration must be at least {SET_SCHEDULE_MIN_WORK_SECONDS} s on {dev.name}"
+                    ))
+                    continue
+                elif dev.device_type != DeviceType.AROMA_LINK:
                     data = {**SET_SCHEDULE_DEFAULTS, **given}
                 elif (
                     not dev.schedule_window_read
@@ -366,16 +394,24 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                             dev.name,
                         )
                         continue
-                await dev.set_schedule(
-                    weekday_mask=weekday_mask,
-                    start_hour=data["start_time"][0],
-                    start_minute=data["start_time"][1],
-                    end_hour=data["end_time"][0],
-                    end_minute=data["end_time"][1],
-                    work_seconds=data["work_seconds"],
-                    pause_seconds=data["pause_seconds"],
-                    enabled=data["enabled"],
-                )
+                try:
+                    await dev.set_schedule(
+                        weekday_mask=weekday_mask,
+                        start_hour=data["start_time"][0],
+                        start_minute=data["start_time"][1],
+                        end_hour=data["end_time"][0],
+                        end_minute=data["end_time"][1],
+                        work_seconds=data["work_seconds"],
+                        pause_seconds=data["pause_seconds"],
+                        enabled=data["enabled"],
+                    )
+                except HomeAssistantError as err:
+                    # The other diffusers still get their schedule.
+                    errors.append(err)
+            if len(errors) == 1:
+                raise errors[0]
+            if errors:
+                raise HomeAssistantError("; ".join(str(err) for err in errors))
 
         hass.services.async_register(
             DOMAIN,
@@ -388,6 +424,74 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     return True
+
+
+@callback
+def _setup_ak_variant(
+    hass: HomeAssistant, entry: ConfigEntry, device: ScentDiffuserDevice,
+) -> None:
+    """Remember an AK unit's CY firmware and follow whether HA hears the unit.
+
+    The firmware decides which entities exist and is only known after a
+    login, so it is kept in the config entry. If the first login comes
+    after setup, the entry is set up once more with what it told.
+    """
+    if not device.ak_cy_variant:
+        cancel_reload = None
+
+        @callback
+        def _reload_when_idle(_now) -> None:
+            # A command may be the reason for this login, or follow it, and
+            # the unit takes one link only: wait until it is closed.
+            nonlocal cancel_reload
+            if device.link_in_use:
+                cancel_reload = async_call_later(hass, 5, _reload_when_idle)
+            else:
+                cancel_reload = None
+                hass.config_entries.async_schedule_reload(entry.entry_id)
+
+        @callback
+        def _cancel_reload() -> None:
+            if cancel_reload is not None:
+                cancel_reload()
+
+        @callback
+        def _on_login() -> None:
+            nonlocal cancel_reload
+            if device.ak_cy_variant:
+                unsub()
+                hass.config_entries.async_update_entry(
+                    entry, data={**entry.data, CONF_AK_CY: True},
+                )
+                cancel_reload = async_call_later(
+                    hass, BLE_IDLE_DISCONNECT_SECONDS + 5, _reload_when_idle,
+                )
+                entry.async_on_unload(_cancel_reload)
+
+        unsub = device.register_state_callback(_on_login)
+        return
+    if not entry.data.get(CONF_AK_CY):
+        hass.config_entries.async_update_entry(entry, data={**entry.data, CONF_AK_CY: True})
+
+    address = entry.data[CONF_BLE_ADDRESS]
+
+    @callback
+    def _seen(*_args) -> None:
+        # Make up for a timed read missed meanwhile; not more often than
+        # that, as a weak signal can come and go all day.
+        if device.set_ble_present(True) and device.refresh_overdue:
+            entry.async_create_background_task(
+                hass, device.async_periodic_refresh(), f"{DOMAIN} returned {address}",
+            )
+
+    device.set_ble_present(bluetooth.async_address_present(hass, address, connectable=True))
+    entry.async_on_unload(bluetooth.async_register_callback(
+        hass, _seen, {"address": address, "connectable": True},
+        bluetooth.BluetoothScanningMode.PASSIVE,
+    ))
+    entry.async_on_unload(bluetooth.async_track_unavailable(
+        hass, lambda _info: device.set_ble_present(False), address, connectable=True,
+    ))
 
 
 async def _setup_oil_estimator(

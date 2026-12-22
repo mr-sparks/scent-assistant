@@ -10,7 +10,9 @@ def make_entry(device_type, index, options=None, name=None):
     address = f"02:00:00:00:01:{index:02X}"
     return MockConfigEntry(
         domain=DOMAIN,
-        title=f"{device_type.value} test",
+        # The first platform names the device after the entry, a later one
+        # after the unit; equal names keep the entity IDs predictable.
+        title=name or f"Test {device_type.value}",
         unique_id=address,
         data={
             "ble_address": address,

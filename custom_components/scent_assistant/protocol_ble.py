@@ -28,7 +28,9 @@ from .const import (
     SM_AK_CMD_V3_READ_GRADE_TABLE, SM_AK_RESP_GRADE_TABLE,
     SM_AK_V3_PRIMARY_ENDPOINT,
     SM_AK_RESP_SCHEDULE_V3, SM_AK_RESP_DEVICE_NAME_V3,
-    SM_AK_RESP_LABEL_V3, SM_AK_RESP_MODEL_V3,
+    SM_AK_RESP_LABEL_V3, SM_AK_RESP_MODEL_V3, SM_AK_RESP_LIMITS,
+    SM_AK_RESP_SLOTS_END, SM_AK_CMD_V3_SET_OIL,
+    SM_AK_FAN_BYTE_AUTO, SM_AK_FAN_BYTE_STOPPED,
     SM_AK_CTRL_BIT_ONOFF, SM_AK_CTRL_BIT_FAN, SM_AK_CTRL_BIT_DEMO,
     SM_AK_CTRL_BIT_RESERVED, SM_AK_CTRL_BIT_LAMP, SM_AK_CTRL_BIT_LOCK,
     SM_AK_LOGIN_PRIMARY, SM_AK_LOGIN_SECONDARY_V3,
@@ -1365,6 +1367,15 @@ class ScentimentProtocol(BleProtocol):
 # reporter validates against real hardware, treat them as beta-quality.
 
 
+@dataclass(frozen=True)
+class AkLimits:
+    """What an AK unit accepts: number of levels, work and pause seconds."""
+
+    levels: int
+    work: tuple[int, int]
+    pause: tuple[int, int]
+
+
 class ScentMarketingAkProtocol(BleProtocol):
     """Scent Marketing — AK family (FFF0 service).
 
@@ -1405,6 +1416,16 @@ class ScentMarketingAkProtocol(BleProtocol):
         # Every slot as last read: index -> dict(enabled, start_hour,
         # start_minute, end_hour, end_minute, mask, grade, work, pause).
         self._v2_slots: dict[int, dict] = {}
+        # What the unit accepts (46 frame), None until it has said so.
+        self._limits: AkLimits | None = None
+        # CY: the slot frames of this connection as the unit sent them
+        # (first endpoint only). Edits change single bytes of these.
+        self._cy_slots: dict[int, bytes] = {}
+        # The same, but kept after a disconnect: what the unit is running.
+        self._cy_known_slots: dict[int, bytes] = {}
+        self._cy_slots_complete = False
+        # CY: (capacity, level) in ml as reported on this connection.
+        self._cy_oil: tuple[int, int] | None = None
 
     # ------------------------------------------------------------------
     # Login handshake (must complete before any other write)
@@ -1437,6 +1458,157 @@ class ScentMarketingAkProtocol(BleProtocol):
     def reset_login_state(self) -> None:
         """Called by the device manager before each fresh BLE connect."""
         self._v3_mode = None
+        self.end_session()
+
+    def end_session(self) -> None:
+        """Forget what counts for one connection only.
+
+        Called when a link ends as well as before a new one, so an edit can
+        never build on what an earlier connection reported.
+        """
+        self._cy_slots.clear()
+        self._cy_slots_complete = False
+        self._cy_oil = None
+
+    def assume_cy(self) -> None:
+        """Take over the firmware variant remembered in the config entry."""
+        self._cy_variant = True
+
+    @property
+    def periodic_refresh(self) -> bool:
+        # The CY firmware reports its state on every connect without being
+        # asked. The others need queries that make some of them beep (#8).
+        return self._cy_variant
+
+    @property
+    def limits(self) -> AkLimits | None:
+        return self._limits
+
+    @property
+    def cy_slots(self) -> dict[int, bytes]:
+        return self._cy_slots
+
+    @property
+    def cy_slots_complete(self) -> bool:
+        """True once the unit has sent its last slot frame (43)."""
+        return self._cy_slots_complete
+
+    @property
+    def cy_oil(self) -> tuple[int, int] | None:
+        return self._cy_oil
+
+    def build_oil_level(self, capacity_ml: int, level_ml: int) -> bytes:
+        """Tell the unit how much oil is in the bottle (a refill).
+
+        The level is a countdown the unit keeps, not a measurement.
+        """
+        return (
+            bytes([SM_AK_CMD_V3_SET_OIL, 0x00])
+            + capacity_ml.to_bytes(2, "big")
+            + level_ml.to_bytes(2, "big")
+        )
+
+    @property
+    def cy_known_slots(self) -> dict[int, bytes]:
+        """The slots as last seen or written, also without a connection."""
+        return self._cy_known_slots
+
+    def _store_cy_slot(self, frame: bytes) -> None:
+        self._cy_slots[frame[5]] = self._cy_known_slots[frame[5]] = frame
+
+    def note_cy_fan(self, fan_byte: int) -> None:
+        """A fan write went out: slot edits must carry the new byte."""
+        for slots in (self._cy_slots, self._cy_known_slots):
+            for index, frame in slots.items():
+                slots[index] = frame[:3] + bytes([fan_byte]) + frame[4:]
+
+    def cy_fan_stopped(self, slot_index: int) -> bool:
+        """True if the fan byte keeps this slot from running."""
+        frame = self._cy_known_slots.get(slot_index)
+        return frame is not None and frame[3] == SM_AK_FAN_BYTE_STOPPED
+
+    @staticmethod
+    def _cy_slot_open(frame: bytes, now: datetime) -> bool:
+        """True if `now` is inside the days and hours of a slot."""
+        start, end = frame[7] * 60 + frame[8], frame[9] * 60 + frame[10]
+        minute = now.hour * 60 + now.minute
+        # Equal times: around the clock.
+        inside = start <= minute < end if start < end else minute >= start or minute < end
+        return inside and bool(frame[11] & (1 << (now.isoweekday() % 7)))
+
+    def cy_running(self, now: datetime) -> bool:
+        """True if any slot has the unit in its spray cycle (when powered)."""
+        return any(
+            frame[6] & 0x02 and frame[3] != SM_AK_FAN_BYTE_STOPPED and self._cy_slot_open(frame, now)
+            for frame in self._cy_known_slots.values()
+        )
+
+    def cy_in_window(self, now: datetime) -> bool:
+        """True inside the window of any slot, enabled or not.
+
+        Also true while no slot has any day, so such a unit is still read.
+        """
+        slots = [frame for frame in self._cy_known_slots.values() if frame[11] & 0x7F]
+        return not slots or any(self._cy_slot_open(frame, now) for frame in slots)
+
+    def build_cy_edit(
+        self,
+        slot_index: int,
+        *,
+        enabled: bool | None = None,
+        start: tuple[int, int] | None = None,
+        end: tuple[int, int] | None = None,
+        weekday_mask: int | None = None,
+        custom_mode: bool | None = None,
+        level: int | None = None,
+        work_seconds: int | None = None,
+        pause_seconds: int | None = None,
+        clear_stop: bool = False,
+    ) -> bytes | None:
+        """Schedule write that changes only the given fields of a slot.
+
+        Every other byte goes back as the unit reported it on this
+        connection, including the ones whose meaning is unknown (bit 2 of
+        offset 6 differs between units). Stored values the selected mode is
+        about to use are brought into the unit's limits. None if the slot
+        hasn't been read.
+        """
+        stored = self._cy_slots.get(slot_index)
+        if stored is None:
+            return None
+        out = bytearray(stored)
+        out[0] = SM_AK_CMD_SCHEDULE_V3
+        out[4] = 0x00  # "running now" in the read-back, 0 in the app's writes
+        if not out[11] & 0x7F:
+            # Never programmed: without a day it could be enabled, but
+            # would never run. Same defaults as for the other V3 units.
+            out[7:12] = bytes([0, 0, 23, 59, SM_AK_DAY_MASK_DAILY])
+        if clear_stop and out[3] == SM_AK_FAN_BYTE_STOPPED:
+            out[3] = SM_AK_FAN_BYTE_AUTO
+        if enabled is not None:
+            out[6] = (out[6] | 0x01 | 0x02) if enabled else ((out[6] | 0x01) & ~0x02)
+        if start is not None:
+            out[7], out[8] = start
+        if end is not None:
+            out[9], out[10] = end
+        if weekday_mask is not None:
+            out[11] = weekday_mask & 0x7F
+        if custom_mode is not None:
+            out[12] = 0x01 if custom_mode else 0x00
+        if level is not None:
+            out[13] = level & 0xFF
+        if work_seconds is not None:
+            out[14:16] = work_seconds.to_bytes(2, "big")
+        if pause_seconds is not None:
+            out[16:18] = pause_seconds.to_bytes(2, "big")
+        if self._limits is not None:
+            if out[12] == 0x01:
+                for at, (low, high) in ((14, self._limits.work), (16, self._limits.pause)):
+                    value = int.from_bytes(out[at:at + 2], "big")
+                    out[at:at + 2] = max(low, min(high, value)).to_bytes(2, "big")
+            else:
+                out[13] = max(1, min(self._limits.levels, out[13]))
+        return bytes(out)
 
     def build_login_primary(self) -> bytes:
         """0x8F + ASCII '8888' — the default app PIN, required before any
@@ -1528,7 +1700,8 @@ class ScentMarketingAkProtocol(BleProtocol):
         # V3 devices don't use the 0x2D control bitmask for fan — they
         # have a dedicated 0x2A short frame. V2 devices keep using the
         # bitmask path.
-        if self.is_v3:
+        # CY is always V3, also while a new login hasn't been answered yet.
+        if self.is_v3 or self._cy_variant:
             # Optimistically cache the fan state so the next V3
             # schedule write (Program toggle, intensity change, …)
             # carries the correct fan byte at offset 3 instead of
@@ -1934,6 +2107,18 @@ class ScentMarketingAkProtocol(BleProtocol):
                 result["fan"] = self._ctrl_bits[SM_AK_CTRL_BIT_FAN]
                 result["light_on"] = self._ctrl_bits[SM_AK_CTRL_BIT_LAMP]
 
+        elif op == SM_AK_RESP_SLOTS_END and self._cy_variant:
+            self._cy_slots_complete = True
+
+        elif op == SM_AK_RESP_LIMITS and len(data) >= 10 and self.is_v3:
+            limits = AkLimits(
+                levels=data[1],
+                work=(int.from_bytes(data[2:4], "big"), int.from_bytes(data[4:6], "big")),
+                pause=(int.from_bytes(data[6:8], "big"), int.from_bytes(data[8:10], "big")),
+            )
+            if limits.levels and all(0 < low < high for low, high in (limits.work, limits.pause)):
+                self._limits = limits
+
         elif op == 0x4B and len(data) >= 6:  # oil block (C8 response)
             # @Mins95's #18 decode: `4B 00 <max_ml u16> <current_ml u16>`.
             # e.g. 4B0003520258 = 850 ml capacity, 600 ml current → 71%.
@@ -1943,6 +2128,10 @@ class ScentMarketingAkProtocol(BleProtocol):
                 result["oil_max_ml"] = max_ml
                 result["oil_current_ml"] = current_ml
                 result["oil_remaining"] = max(0, min(100, round(100 * current_ml / max_ml)))
+                # Units with several pumps may report one block per pump;
+                # `2B 00` sets the first.
+                if self._cy_variant and data[1] == 0x00 and self._cy_oil is None:
+                    self._cy_oil = (max_ml, current_ml)
 
         elif op == 0x50 and len(data) >= 8:  # oil info (CE response)
             # @Mins95's #18 decode:
@@ -2087,6 +2276,8 @@ class ScentMarketingAkProtocol(BleProtocol):
             # stale optimistic value (#20).
             work_seconds = pause_seconds = None
             if len(data) >= 18:
+                if self._cy_variant:
+                    self._store_cy_slot(bytes(data[:18]))
                 work_seconds = (data[14] << 8) | data[15]
                 pause_seconds = (data[16] << 8) | data[17]
             self._absorb_schedule(

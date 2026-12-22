@@ -51,12 +51,12 @@ set_schedule:
         time:
     work_seconds:
       name: Work Duration (seconds)
-      description: "How long each spray lasts in seconds"
+      description: "How long each spray lasts in seconds. Less than 5 only works on a unit that reports a lower limit."
       required: false
       example: 15
       selector:
         number:
-          min: 5
+          min: 1
           max: 600
           unit_of_measurement: seconds
     pause_seconds:

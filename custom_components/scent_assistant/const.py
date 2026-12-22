@@ -373,6 +373,26 @@ SM_AK_LOGIN_TAG_CY = b"CY_"
 SM_AK_V3_CY_FAN_OFF = bytes.fromhex("2A01020200")
 # Its unasked state push (~25 frames) took 1.5 s in both A309 captures.
 SM_AK_CY_PUSH_SETTLE_SECONDS = 2.0
+# How much longer an edit waits for the slot it is based on when the push
+# is late (weak link).
+SM_AK_CY_SLOT_WAIT_SECONDS = 3.0
+# Part of the CY push: `46 <levels> <work min> <work max> <pause min>
+# <pause max> 01 00`, u16-be seconds. HLS450+: 46 04 0003 000F 002D 0384
+# (4 levels, 3-15 s, 45-900 s; its own grade table runs from 15/210 to
+# 15/45). A305M (#69): 46 14 0005 01F4 0005 01F4 (20 levels, 5-500 s).
+# The unit stores values outside these limits without complaint.
+SM_AK_RESP_LIMITS = 0x46
+# Refill, as the official app sends it (@Mins95's V3 capture, #18):
+# `2B 00 <capacity ml u16> <level ml u16>`, the layout of the 4B report.
+SM_AK_CMD_V3_SET_OIL = 0x2B
+# A lone `43` follows the last 4A slot frame.
+SM_AK_RESP_SLOTS_END = 0x43
+# Offset 3 of the slot frames, "fan off". It stops the pump as well.
+SM_AK_FAN_BYTE_AUTO = 0x01
+SM_AK_FAN_BYTE_STOPPED = 0x02
+# Models whose fan byte is no fan switch. An HLS450+ runs with 01; 02 just
+# stops it, with Power and Program still on.
+SM_AK_MODELS_WITHOUT_FAN = frozenset({"HLS450+"})
 
 # V3 schedule layout has only two slots, fixed by purpose in the official
 # app's UI (Weekend / Weekday). The slot index is captured verbatim — we
@@ -392,6 +412,17 @@ SM_AK_DAY_MASK_SAT = 0x40
 SM_AK_DAY_MASK_WEEKDAYS = 0x3E  # Mon-Fri
 SM_AK_DAY_MASK_WEEKEND = 0x41   # Sat+Sun
 SM_AK_DAY_MASK_DAILY = 0x7F
+
+
+def ak_day_mask(weekday_mask: int) -> int:
+    """Turn a WEEKDAY_* mask (bit 0 = Monday) into the AK one (bit 0 = Sunday)."""
+    return ((weekday_mask << 1) & 0x7E) | ((weekday_mask >> 6) & 0x01)
+
+
+def weekday_mask_from_ak(day_mask: int) -> int:
+    """The reverse of `ak_day_mask`."""
+    return ((day_mask >> 1) & 0x3F) | ((day_mask & 0x01) << 6)
+
 
 # Scent Marketing app — GW family (EE01 service, framed DP protocol)
 SM_GW_SERVICE_UUID = "0000ee01-0000-1000-8000-00805f9b34fb"
@@ -733,6 +764,24 @@ BLE_REFRESH_INTERVAL_SECONDS = 300
 AL_COUNTDOWN_TICK_SECONDS = 30
 # Lowest refresh interval accepted; a lower stored value reads as this.
 BLE_REFRESH_INTERVAL_MIN_SECONDS = 60
+# Scent Marketing AK, CY firmware: every connect runs the login handshake,
+# and the unit only reports its state right after it. Its oil level moves a
+# fraction of a millilitre a day, so an hourly read (inside the schedule
+# window only) is plenty.
+AK_CY_REFRESH_INTERVAL_SECONDS = 3600
+BLE_REFRESH_INTERVAL_MAX_SECONDS = 3600
+AK_CY_REFRESH_INTERVAL_MAX_SECONDS = 86400
+# How often to check whether such a read is due and the window is open.
+AK_CY_REFRESH_TICK_SECONDS = 300
+
+
+def refresh_interval_range(entry_data) -> tuple[int, int]:
+    """Default and highest timed refresh interval of a config entry, in seconds."""
+    if entry_data.get(CONF_AK_CY):
+        return AK_CY_REFRESH_INTERVAL_SECONDS, AK_CY_REFRESH_INTERVAL_MAX_SECONDS
+    return BLE_REFRESH_INTERVAL_SECONDS, BLE_REFRESH_INTERVAL_MAX_SECONDS
+
+
 # bleak_retry_connector max-attempts (device connects and the config
 # flow's GATT probe). HA's bluetooth stack already layers its own
 # retries on top of ours, so keeping this low avoids 6-8 rapid connect
