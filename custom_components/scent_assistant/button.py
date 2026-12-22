@@ -9,6 +9,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
+from .capability_entity import remove_registered
 from .const import DOMAIN, DeviceType
 from .device import ScentDiffuserDevice
 
@@ -25,7 +26,15 @@ async def async_setup_entry(
     if device.device_type == DeviceType.SCENTIMENT:
         return
 
-    entities: list[ButtonEntity] = [TimeSyncButton(device, entry)]
+    entities: list[ButtonEntity] = []
+    if device.ak_cy_variant:
+        # Every login sets the clock and makes the unit report everything,
+        # so one Refresh button covers both.
+        remove_registered(hass, entry, {f"{device.unique_id}_time_sync"})
+        entities.append(RefreshButton(device, entry))
+        entities.append(ResetOilButton(device, entry))
+    else:
+        entities.append(TimeSyncButton(device, entry))
     # Momentary diffusion is power-on + delayed power-off, which only
     # makes sense on families where power is a plain on/off (Aroma-Link).
     # AFT Aroma: Diffuse Now is the device's own test spray (0x05).
@@ -39,7 +48,7 @@ async def async_setup_entry(
         entities.append(RefreshSchedulesButton(device, entry))
     # AI-Diffuser polls status and oil only; Refresh re-reads everything.
     if device.device_type == DeviceType.AI_DIFFUSER:
-        entities.append(AiDiffuserRefreshButton(device, entry))
+        entities.append(RefreshButton(device, entry))
     # Multi-schedule Aromely units have no one-shot command, but the firmware
     # sprays when a schedule's enable flag is rewritten.
     if device.device_type == DeviceType.AROMELY_ARO_MAX and device.schedule_slot_count > 1:
@@ -83,8 +92,22 @@ class MomentaryDiffuseButton(ButtonEntity):
             )
 
 
-class ResetOilButton(ButtonEntity):
-    """Tell an AFT Aroma unit the bottle was refilled (oil level -> 100 %)."""
+class _FollowsPresence(ButtonEntity):
+    """Unavailable while nothing hears the unit, like the other entities."""
+
+    _device: ScentDiffuserDevice
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        self.async_on_remove(self._device.register_state_callback(self.async_write_ha_state))
+
+    @property
+    def available(self) -> bool:
+        return self._device.connection_mode == "ble" and self._device.available
+
+
+class ResetOilButton(_FollowsPresence):
+    """Tell the unit the bottle was refilled (AFT Aroma, AK CY): level -> 100 %."""
 
     _attr_has_entity_name = True
     _attr_name = "Reset Oil Level"
@@ -96,10 +119,6 @@ class ResetOilButton(ButtonEntity):
         self._attr_device_info = {
             "identifiers": {(DOMAIN, device.unique_id)},
         }
-
-    @property
-    def available(self) -> bool:
-        return self._device.connection_mode == "ble"
 
     async def async_press(self) -> None:
         if not await self._device.reset_oil():
@@ -181,8 +200,8 @@ class SprayNowButton(ButtonEntity):
             )
 
 
-class AiDiffuserRefreshButton(RefreshSchedulesButton):
-    """Re-read model, schedules, day masks, oil and status from an AI-Diffuser unit."""
+class RefreshButton(_FollowsPresence, RefreshSchedulesButton):
+    """Re-read everything the unit reports (AI-Diffuser, Scent Marketing AK CY)."""
 
     _attr_name = "Refresh"
 

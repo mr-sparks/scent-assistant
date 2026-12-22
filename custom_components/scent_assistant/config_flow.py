@@ -28,8 +28,9 @@ from .const import (
     CONF_CONNECTION_MODE,
     CONF_GW_PASSWORD,
     CONF_REFRESH_INTERVAL,
-    BLE_REFRESH_INTERVAL_SECONDS,
     BLE_REFRESH_INTERVAL_MIN_SECONDS,
+    refresh_interval_range,
+    CONF_AK_CY,
     CONF_AFT_PIN,
     AFT_DEFAULT_PIN,
     CONF_OIL_ESTIMATION_ENABLED,
@@ -506,7 +507,9 @@ def _has_refresh_option(entry: config_entries.ConfigEntry) -> bool:
     if entry.data.get(CONF_CONNECTION_MODE, "ble") != "ble":
         return False
     device_type = _entry_device_type(entry)
-    return device_type is not None and get_protocol(device_type).periodic_refresh
+    return device_type is not None and (
+        get_protocol(device_type).periodic_refresh or bool(entry.data.get(CONF_AK_CY))
+    )
 
 
 def _has_oil_option(entry: config_entries.ConfigEntry) -> bool:
@@ -531,12 +534,13 @@ class ScentDiffuserOptionsFlow(config_entries.OptionsFlow):
         """Set the BLE refresh interval and the optional oil estimate."""
         refresh = _has_refresh_option(self._entry)
         oil = _has_oil_option(self._entry)
+        default_interval, max_interval = refresh_interval_range(self._entry.data)
         if user_input is not None:
             options = dict(self._entry.options)
             if refresh:
                 options.pop(CONF_REFRESH_INTERVAL, None)
                 interval = user_input[CONF_REFRESH_INTERVAL]
-                if interval != BLE_REFRESH_INTERVAL_SECONDS:
+                if interval != default_interval:
                     options[CONF_REFRESH_INTERVAL] = interval
             if oil:
                 # Stored only once the estimate has been switched on, so an
@@ -552,11 +556,11 @@ class ScentDiffuserOptionsFlow(config_entries.OptionsFlow):
         current_options = self._entry.options
         schema: dict = {}
         if refresh:
-            current = current_options.get(CONF_REFRESH_INTERVAL, BLE_REFRESH_INTERVAL_SECONDS)
+            current = current_options.get(CONF_REFRESH_INTERVAL, default_interval)
             current = max(BLE_REFRESH_INTERVAL_MIN_SECONDS, int(current))
             schema[vol.Required(CONF_REFRESH_INTERVAL, default=current)] = vol.All(
                 vol.Coerce(int),
-                vol.Range(min=BLE_REFRESH_INTERVAL_MIN_SECONDS, max=3600),
+                vol.Range(min=BLE_REFRESH_INTERVAL_MIN_SECONDS, max=max_interval),
             )
         if oil:
             schema[vol.Required(

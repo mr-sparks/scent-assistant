@@ -82,10 +82,7 @@ class DiffuserStartTime(TimeEntity):
 
     async def async_set_value(self, value: time) -> None:
         """Set the start time and write schedule to device."""
-        await self._device.set_schedule_window(
-            value.hour, value.minute,
-            self._device.state.end_hour, self._device.state.end_minute,
-        )
+        await self._device.set_schedule_window(start=(value.hour, value.minute))
 
 
 class DiffuserEndTime(TimeEntity):
@@ -120,10 +117,7 @@ class DiffuserEndTime(TimeEntity):
 
     async def async_set_value(self, value: time) -> None:
         """Set the end time and write schedule to device."""
-        await self._device.set_schedule_window(
-            self._device.state.start_hour, self._device.state.start_minute,
-            value.hour, value.minute,
-        )
+        await self._device.set_schedule_window(end=(value.hour, value.minute))
 
 
 class ScentTechTimerTime(ScentTechTimerEntity, TimeEntity):

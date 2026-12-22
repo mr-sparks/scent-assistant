@@ -15,6 +15,15 @@ from .device import ScentDiffuserDevice
 _LOGGER = logging.getLogger(__name__)
 
 
+def remove_registered(hass: HomeAssistant, entry: ConfigEntry, unique_ids: set[str]) -> None:
+    """Take entities this unit doesn't have out of the registry."""
+    registry = er.async_get(hass)
+    for reg_entry in er.async_entries_for_config_entry(registry, entry.entry_id):
+        if reg_entry.unique_id in unique_ids:
+            _LOGGER.info("Removing %s: the unit has no use for it", reg_entry.entity_id)
+            registry.async_remove(reg_entry.entity_id)
+
+
 def add_when_present(
     hass: HomeAssistant,
     entry: ConfigEntry,
@@ -31,12 +40,7 @@ def add_when_present(
         if found:
             async_add_entities(entities)
             return True
-        registry = er.async_get(hass)
-        unique_ids = {entity.unique_id for entity in entities}
-        for reg_entry in er.async_entries_for_config_entry(registry, entry.entry_id):
-            if reg_entry.unique_id in unique_ids:
-                _LOGGER.info("Removing %s: the unit reports no such hardware", reg_entry.entity_id)
-                registry.async_remove(reg_entry.entity_id)
+        remove_registered(hass, entry, {entity.unique_id for entity in entities})
         return True
 
     if resolve():

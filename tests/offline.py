@@ -18,6 +18,10 @@ class HomeAssistantError(Exception):
     """Minimal stand-in for the HA action exception (no HA installed)."""
 
 
+class ServiceValidationError(HomeAssistantError):
+    pass
+
+
 class BleakError(Exception):
     """Minimal stand-in for the BLE transport exception."""
 
@@ -86,7 +90,11 @@ def load_modules():
         UnitOfVolume=SimpleNamespace(MILLILITERS="mL"),
     )
     module("homeassistant.core", HomeAssistant=object, CoreState=object)
-    module("homeassistant.exceptions", HomeAssistantError=HomeAssistantError)
+    module(
+        "homeassistant.exceptions",
+        HomeAssistantError=HomeAssistantError,
+        ServiceValidationError=ServiceValidationError,
+    )
     module("homeassistant.helpers")
     module("homeassistant.helpers.device_registry")
     module("homeassistant.helpers.entity_registry")

@@ -53,7 +53,7 @@
 | Scentiment Diffuser Air 2 | Scentiment | BLE | JSON-over-BLE protocol; intensity, RGB LED, battery |
 | Scentiment Mini 2 (DA37) | Scentiment | BLE | Same protocol as the Air 2; power, level 1–3, battery. Shown as "Scentiment Air 2" on the device page |
 | Scent Marketing diffusers (SA_* series) | Scent Marketing | BLE | V2 + V3 variants; Power, Fan, Program switch, intensity, schedule read-back |
-| Home Luxury Scents HLS-450+ | Home Luxury Scents | BLE | Rebadged Scent Marketing AK family |
+| Home Luxury Scents HLS-450+ | Home Luxury Scents | BLE | Rebadged Scent Marketing AK family, CY firmware |
 | Aromely Aro Max | Aromely | BLE | Power, Fan, daily schedule (work/pause), HVAC scent diffuser |
 | Scent Master Pro units (`YGZK-XXJ-TJ-…`) | Scent Master Pro | BLE | Same firmware as the Aro Max with five schedules: Schedule 1–5 switch, start/end, spray/pause and weekday entities, Spray Now button (rewrites the enable flag of a schedule that holds no program, which makes the unit spray once). No Power, Fan or battery: the unit has no register for them. Tested on a `-TJ-` unit only |
 | ADS644BT | AI-Diffuser | BLE | Power, schedule window + work/pause of the active slot, all six slots (the app's "Modes") as Schedule 1–6 entities, time sync, oil level/capacity/consumption with Oil Level and Oil Consumption numbers (refills, and the rate the unit counts down with) (HA keeps the level when the unit falls back to its last Oil Set after a power cycle or a schedule read; a refill entered while it is out of reach is written on the next connection; enter refills with the Oil Level number, since a refill made in the app to the same amount as last time looks like such a fallback and is ignored). Oil writes make the unit beep, so they only happen when you set one of these; detected by its `1F71` service UUID. Status and oil are polled every 5 min; the Refresh button re-reads everything. The clock is only set from Sync Time, because setting it makes the unit beep three times |
@@ -218,6 +218,17 @@ The set of entities depends on which device family is connected.
 | Oil remaining | Sensor | Fragrance level percentage (V3 models with an oil sensor) |
 | Oil remaining (ml) / Oil capacity | Sensor | Current and total fragrance volume (V3) |
 | Oil consumption / Oil days remaining | Sensor | Usage rate and estimated days left (V3; days computed in Custom mode) |
+
+Units with CY firmware (the login reply starts with `CY_V3`, e.g. HLS-450+, A309, A305M) differ:
+
+- No Child Lock and Lamp. The HLS-450+ has no Fan switch either: its fan bit stops the whole unit.
+- Intensity, Work and Pause Duration have the range the unit reports (HLS-450+: 4 levels, 3-15 s, 45-900 s). Values outside it are refused.
+- Changing one setting leaves the others as they are on the unit, including what was changed in its app. `set_schedule` keeps every field that is left out.
+- Status is `off`, `idle` or `running`. It follows the schedule, so it also changes between two reads.
+- Refresh reads everything and sets the clock. It replaces Sync Time.
+- After a refill, press Reset Oil Level for a full bottle or enter the amount in Oil Level. The unit counts down from there; it can't measure the oil. Both read the level back, which takes a few seconds.
+- Home Assistant reads the unit every hour inside its schedule window. **Configure** changes the interval (60-86400 seconds); a read that falls outside the window is made up when it opens.
+- All entities are unavailable while no Bluetooth adapter or proxy hears the unit.
 
 ### Scent Marketing GW family
 

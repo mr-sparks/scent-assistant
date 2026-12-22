@@ -7,9 +7,8 @@ from homeassistant.components.switch import SwitchEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
-import homeassistant.helpers.entity_registry as er
 
-from .capability_entity import add_when_present
+from .capability_entity import add_when_present, remove_registered
 from .const import CONF_AK_CY, DOMAIN, DeviceType
 from .device import ScentDiffuserDevice
 from .timer_entity import TIMER_SLOTS, ScentTechTimerEntity, timer_slots_for
@@ -92,41 +91,19 @@ def _add_ak_lock_and_lamp(
 ) -> None:
     """Child lock and Lamp for AK units, except the CY firmware.
 
-    CY units report `4D <power> FF`: the mask is always FF, so neither bit
-    can be read, and their app shows neither control (#69). The firmware is
-    only known after the first login, so the switches are created as before
-    and removed once a unit turns out to be CY; that is remembered in the
-    config entry, and they are not created again.
+    CY units report `4D <power> FF` or `4D <power>`: neither bit can be
+    read, and their app shows neither control (#69). The firmware is only
+    known after the first login; `async_setup_entry` then remembers it in
+    the config entry and sets the entry up again without the two.
     """
     unique_ids = {f"{device.unique_id}_lock", f"{device.unique_id}_lamp"}
 
-    def remove_registered() -> None:
-        registry = er.async_get(hass)
-        for reg_entry in er.async_entries_for_config_entry(registry, entry.entry_id):
-            if reg_entry.unique_id in unique_ids:
-                _LOGGER.info(
-                    "Removing %s: this firmware has no such control", reg_entry.entity_id
-                )
-                registry.async_remove(reg_entry.entity_id)
-
     if entry.data.get(CONF_AK_CY):
-        remove_registered()
+        remove_registered(hass, entry, unique_ids)
         return
 
     entities.append(DiffuserLockSwitch(device, entry))
     entities.append(DiffuserLampSwitch(device, entry))
-
-    def on_state_update() -> None:
-        if not device.ak_cy_variant:
-            return
-        remove()
-        remove_registered()
-        hass.config_entries.async_update_entry(
-            entry, data={**entry.data, CONF_AK_CY: True}
-        )
-
-    remove = device.register_state_callback(on_state_update)
-    device._capability_unsubs.append(remove)
 
 
 class _PendingSwitch(SwitchEntity):
@@ -325,7 +302,7 @@ class DiffuserFanSwitch(_PendingSwitch):
     def available(self) -> bool:
         if self._is_cloud_only:
             return False
-        return self._device.connection_mode == "ble"
+        return self._device.connection_mode == "ble" and self._device.available
 
     @property
     def extra_state_attributes(self) -> dict:

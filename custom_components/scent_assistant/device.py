@@ -17,7 +17,7 @@ from bleak_retry_connector import establish_connection
 
 from homeassistant.components import bluetooth
 from homeassistant.core import CoreState, HomeAssistant
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 import homeassistant.helpers.device_registry as dr
 
 from .const import (
@@ -33,8 +33,14 @@ from .const import (
     BLE_INITIAL_REFRESH_RETRY_SECONDS,
     BLE_INITIAL_SILENT_READS_MAX,
     SM_AK_CY_PUSH_SETTLE_SECONDS,
+    SM_AK_CY_SLOT_WAIT_SECONDS,
+    SM_AK_MODELS_WITHOUT_FAN,
+    SM_AK_V3_SLOT_WEEKEND,
+    ak_day_mask,
+    weekday_mask_from_ak,
     CLOUD_SCHEDULE_REFRESH_EVERY,
     BLE_REFRESH_INTERVAL_SECONDS,
+    AK_CY_REFRESH_TICK_SECONDS,
     DEFAULT_CONNECT_TIMEOUT,
     DEFAULT_WORK_DURATION,
     DEFAULT_PAUSE_DURATION,
@@ -50,6 +56,7 @@ from .protocol_ble import (
     AromaLinkBleProtocol,
     ScentimentProtocol,
     ScentMarketingAkProtocol,
+    AkLimits,
     ScentMarketingGwProtocol,
     ScentMarketingGwXorProtocol,
     AromelyAroMaxProtocol,
@@ -132,6 +139,7 @@ class ScentDiffuserDevice:
         entry_id: str | None = None,
         aft_pin: int | None = None,
         aft_slot: int | None = None,
+        ak_cy: bool = False,
     ) -> None:
         # HomeAssistant reference, used to fetch a cached BLEDevice via
         # the core bluetooth integration before opening a connection.
@@ -200,6 +208,13 @@ class ScentDiffuserDevice:
             self._device_type, mac=mac, pid=pid, name=ble_name,
             aft_pin=aft_pin, aft_slot=aft_slot,
         )
+        if ak_cy and isinstance(self._protocol, ScentMarketingAkProtocol):
+            self._protocol.assume_cy()
+        # CY schedule edits are read-modify-write on one slot.
+        self._cy_edit_lock = asyncio.Lock()
+        # Whether HA's Bluetooth stack currently hears the unit; None while
+        # nothing tracks it (see async_setup_entry).
+        self._ble_present: bool | None = None
         # AFT Aroma: called with the managed schedule slot once it is first
         # chosen, so __init__ can persist it in the config entry.
         self.on_aft_slot_chosen: callable | None = None
@@ -373,6 +388,8 @@ class ScentDiffuserDevice:
             return f"Aromasound {self._protocol.model.name}"
         if self._device_type == DeviceType.AROMA_LINK and self._state.model_code:
             base = f"{base} {self._state.model_code}"
+        if self._ak_cy and self._state.model_code:
+            base = f"{self._state.model_code} ({base})"
         # Append the PID when known — different OEMs share the same family
         # but have distinct PIDs, useful for triage.
         pid = self._sm_metadata.get("pid")
@@ -401,6 +418,8 @@ class ScentDiffuserDevice:
         # default; an unknown flag keeps the default so a failed first
         # connect never drops the switch from a device that has one.
         if self._state.has_fan is False:
+            return False
+        if self._ak_cy and self._state.model_code in SM_AK_MODELS_WITHOUT_FAN:
             return False
         return self._protocol.supports_fan()
 
@@ -433,6 +452,8 @@ class ScentDiffuserDevice:
 
     @property
     def fan_present(self) -> bool | None:
+        if self._ak_cy and self._state.model_code is None:
+            return None  # the model decides
         return self._once_reported(self.supports_fan)
 
     @property
@@ -518,6 +539,45 @@ class ScentDiffuserDevice:
             "slots_enabled": {
                 index: slot["enabled"] for index, slot in sorted(proto._v2_slots.items())
             },
+        }
+
+    @property
+    def _ak_cy(self) -> bool:
+        proto = self._protocol
+        return (
+            bool(self._ble_address)
+            and isinstance(proto, ScentMarketingAkProtocol)
+            and proto.is_cy_variant
+        )
+
+    @property
+    def link_in_use(self) -> bool:
+        """True while a Bluetooth link is open or something works on one."""
+        return (
+            self._ble_lock.locked()
+            or self._cy_edit_lock.locked()
+            or bool(self._ble_client and self._ble_client.is_connected)
+        )
+
+    @property
+    def schedule_weekday_mask(self) -> int | None:
+        """Days of the schedule with bit 0 = Monday, None if not known."""
+        mask = self._state.weekday_mask
+        return weekday_mask_from_ak(mask) if self._ak_cy and mask is not None else mask
+
+    @property
+    def ak_limits(self) -> AkLimits | None:
+        """Levels and work/pause range an AK unit reported, None if unknown."""
+        proto = self._protocol
+        return proto.limits if isinstance(proto, ScentMarketingAkProtocol) else None
+
+    @property
+    def ak_cy_slots(self) -> dict[int, str] | None:
+        """The slot frames as last read or written (diagnostics)."""
+        if not self._ak_cy:
+            return None
+        return {
+            index: frame.hex() for index, frame in sorted(self._protocol.cy_known_slots.items())
         }
 
     @property
@@ -608,7 +668,15 @@ class ScentDiffuserDevice:
 
     @property
     def available(self) -> bool:
-        return self.connection_mode != "offline"
+        return self.connection_mode != "offline" and self._ble_present is not False
+
+    def set_ble_present(self, present: bool) -> bool:
+        """Take over whether HA hears the unit; True if it just came back."""
+        returned = present and self._ble_present is False
+        if present != self._ble_present:
+            self._ble_present = present
+            self._notify_state_changed()
+        return returned
 
     def register_state_callback(self, callback: callable) -> Callable[[], None]:
         """Add a state listener; return a function that removes it."""
@@ -676,6 +744,8 @@ class ScentDiffuserDevice:
                 )
                 return False
 
+            if isinstance(self._protocol, ScentMarketingAkProtocol):
+                self._protocol.end_session()
             try:
                 _LOGGER.debug("BLE connecting to %s", self._ble_name)
                 # Under HA, connect through the BLEDevice that HA's
@@ -1087,6 +1157,8 @@ class ScentDiffuserDevice:
         the connect / delayed-disconnect paths (which already do).
         """
         client = self._ble_client
+        if isinstance(self._protocol, ScentMarketingAkProtocol):
+            self._protocol.end_session()
         if client is not None and self._ble_notify_subscribed:
             try:
                 await client.stop_notify(self._protocol.notify_char_uuid)
@@ -1516,6 +1588,38 @@ class ScentDiffuserDevice:
                     dev_entry.id, model=self.model_name, sw_version=self._state.firmware_version,
                 )
 
+    @property
+    def active_durations(self) -> tuple[int, int] | None:
+        """Work and pause seconds the unit runs with, None if unknown.
+
+        Custom mode uses the stored durations, Level mode the unit's grade
+        table indexed by the level.
+        """
+        s = self._state
+        if s.schedule_custom_mode:
+            if s.work_seconds and s.pause_seconds:
+                return s.work_seconds, s.pause_seconds
+        elif s.schedule_custom_mode is False and s.grade_table and s.intensity:
+            if 0 < s.intensity <= len(s.grade_table):
+                return s.grade_table[s.intensity - 1]
+        return None
+
+    @property
+    def cy_status(self) -> str | None:
+        """off / idle / running for a CY unit; None before the first read.
+
+        The unit doesn't report single sprays, but it runs its cycle
+        exactly while it is on, the program is enabled and the clock HA
+        sets on every connect is inside the window. That also holds
+        between two reads.
+        """
+        s = self._state
+        if s.power is None:
+            return None
+        if not s.power:
+            return "off"
+        return "running" if self._protocol.cy_running(datetime.now()) else "idle"
+
     def _recompute_oil_days(self) -> bool:
         """Derive estimated oil days-remaining the way the official app does.
 
@@ -1548,20 +1652,13 @@ class ScentDiffuserDevice:
                 # Duty cycle: Custom mode carries the real work/pause; Level
                 # mode uses the device grade table (0x47), indexed by the
                 # selected intensity.
-                work = pause = None
-                if s.schedule_custom_mode and s.work_seconds and s.pause_seconds:
-                    work, pause = s.work_seconds, s.pause_seconds
-                elif (
-                    s.schedule_custom_mode is False
-                    and s.grade_table
-                    and s.intensity
-                ):
-                    idx = s.intensity - 1
-                    if 0 <= idx < len(s.grade_table) and s.grade_table[idx]:
-                        work, pause = s.grade_table[idx]
-                if work and pause and hours > 0:
+                durations = self.active_durations
+                if durations and hours > 0:
+                    work, pause = durations
                     duty = work / (work + pause)
                     daily = cons * hours * duty
+                    if self._ak_cy and s.weekday_mask:
+                        daily *= (s.weekday_mask & 0x7F).bit_count() / 7
                     if daily > 0:
                         new = round(cur / daily)
         if new != prev:
@@ -1575,6 +1672,17 @@ class ScentDiffuserDevice:
 
     async def set_power(self, on: bool) -> bool:
         """Turn device on or off."""
+        if not await self.is_ak_cy():
+            return await self._set_power(on)
+        # Not while an edit or a refresh has the link.
+        async with self._cy_edit_lock:
+            if not await self._set_power(on):
+                raise self._unreachable()
+        if on:
+            await self._cy_clear_stop()
+        return True
+
+    async def _set_power(self, on: bool) -> bool:
         # Try BLE
         if self._ble_address:
             if isinstance(self._protocol, AromasoundProtocol):
@@ -1613,6 +1721,145 @@ class ScentDiffuserDevice:
 
         return False
 
+    # ---- Scent Marketing AK, CY firmware: read-modify-write edits --------
+
+    async def is_ak_cy(self) -> bool:
+        """True for a CY unit; logs in first if no connect has told yet."""
+        proto = self._protocol
+        if not self._ble_address or not isinstance(proto, ScentMarketingAkProtocol):
+            return False
+        if not proto.is_cy_variant and not proto.login_completed:
+            await self._ble_connect()
+        return proto.is_cy_variant
+
+    def _unreachable(self) -> HomeAssistantError:
+        return HomeAssistantError(
+            f"Could not reach {self._ble_name} over Bluetooth; nothing was changed"
+            + self._last_seen_hint()
+        )
+
+    async def _cy_edit(
+        self,
+        *,
+        level: int | None = None,
+        work_seconds: int | None = None,
+        pause_seconds: int | None = None,
+        **changes,
+    ) -> bool:
+        """Change single fields of the CY unit's schedule slot.
+
+        The slot is written as a whole, and the unit pushes its state on
+        every connect. Building the frame from HA's copy before that push
+        wrote outdated values back over an earlier edit, and the push then
+        put the old value back into HA. So: connect, let the push land,
+        change the unit's own frame, write it, and show what was written.
+        """
+        proto = self._protocol
+        async with self._cy_edit_lock:
+            await self._cy_session(lambda: proto.cy_slots_complete)
+            index = self._state.schedule_slot
+            if index not in proto.cy_slots:
+                index = SM_AK_V3_SLOT_WEEKEND
+            limits = proto.limits
+            if limits is not None:
+                for label, value, (low, high) in (
+                    ("Intensity", level, (1, limits.levels)),
+                    ("Work duration", work_seconds, limits.work),
+                    ("Pause duration", pause_seconds, limits.pause),
+                ):
+                    if value is not None and not low <= value <= high:
+                        raise ServiceValidationError(
+                            f"{label} must be {low} to {high} on {self._ble_name}, not {value}"
+                        )
+            frame = proto.build_cy_edit(
+                index, level=level, work_seconds=work_seconds,
+                pause_seconds=pause_seconds, **changes,
+            )
+            if frame is None:
+                raise HomeAssistantError(
+                    f"{self._ble_name} didn't report its schedule; nothing was changed. Try again."
+                )
+            if not await self._ble_execute(frame):
+                raise self._unreachable()
+            # The written frame has the layout of the read-back.
+            for field, value in proto.parse_notification(b"\x4a" + frame[1:]).items():
+                setattr(self._state, field, value)
+            self._recompute_oil_days()
+            self._notify_state_changed()
+            return True
+
+    async def _cy_wait(self, reported: Callable[[], bool]) -> None:
+        """Give a late push some more time."""
+        loop = asyncio.get_event_loop()
+        deadline = loop.time() + SM_AK_CY_SLOT_WAIT_SECONDS
+        while not reported() and loop.time() < deadline:
+            await asyncio.sleep(0.1)
+
+    async def _cy_session(self, reported: Callable[[], bool]) -> None:
+        """Connect and have what the unit reports after a login.
+
+        A link that is already open, or a push lost on a weak one, may lack
+        it. Waiting longer doesn't help then, only a new login does.
+        """
+        if not await self._ble_connect():
+            raise self._unreachable()
+        await self._cy_wait(reported)
+        if not reported():
+            if not await self._cy_relogin():
+                raise self._unreachable()
+            await self._cy_wait(reported)
+
+    async def _cy_relogin(self) -> bool:
+        """Make the unit report everything; it does so only after a login."""
+        async with self._ble_lock:
+            await self._teardown_ble_client(reason="refresh")
+        return await self._ble_connect()
+
+    async def _cy_set_oil(self, level: float | None) -> None:
+        """Refill: set the oil in the bottle, None for a full one.
+
+        The unit doesn't answer the write, so the level is read back.
+        """
+        proto = self._protocol
+        async with self._cy_edit_lock:
+            await self._cy_session(lambda: proto.cy_oil is not None)
+            if proto.cy_oil is None:
+                raise HomeAssistantError(
+                    f"{self._ble_name} didn't report its oil level; nothing was changed. Try again."
+                )
+            capacity = proto.cy_oil[0]
+            wanted = capacity if level is None else round(level)
+            if not 0 <= wanted <= capacity:
+                raise ServiceValidationError(
+                    f"Oil level must be 0 to {capacity} mL on {self._ble_name}, not {wanted}"
+                )
+            if not await self._ble_execute(proto.build_oil_level(capacity, wanted)):
+                raise self._unreachable()
+            await asyncio.sleep(0.5)
+            read_back = await self._cy_relogin()
+            if read_back:
+                await self._cy_wait(lambda: proto.cy_oil is not None)
+            if not read_back or proto.cy_oil is None:
+                raise HomeAssistantError(
+                    f"The oil level was sent to {self._ble_name}, but reading it back failed. "
+                    "Press Refresh to see what the unit has."
+                )
+            # It may already have counted down a little.
+            if not wanted - 1 <= proto.cy_oil[1] <= wanted:
+                raise HomeAssistantError(
+                    f"{self._ble_name} did not take over the oil level: "
+                    f"it reports {proto.cy_oil[1]} mL instead of {wanted} mL"
+                )
+
+    async def _cy_clear_stop(self) -> None:
+        """Let a unit run again whose fan byte was left on "stopped".
+
+        Only on models without a fan switch: there nothing else in HA would
+        show or undo it.
+        """
+        if not self.supports_fan and self._protocol.cy_fan_stopped(self._state.schedule_slot):
+            await self._cy_edit(clear_stop=True)
+
     async def _ak_v2_power(self, on: bool) -> bool:
         """Switch a V2 AK unit through its schedule's enabled bit.
 
@@ -1644,8 +1891,12 @@ class ScentDiffuserDevice:
         """Tell an AFT Aroma unit the bottle was refilled (oil level -> 100 %).
 
         The level is a countdown the device keeps, not a measurement: it
-        stays where it was after a refill until this is sent.
+        stays where it was after a refill until this is sent. The same goes
+        for a Scent Marketing AK unit with CY firmware.
         """
+        if await self.is_ak_cy():
+            await self._cy_set_oil(None)
+            return True
         if not self._ble_address or not isinstance(self._protocol, AftAromaProtocol):
             return False
         if await self._ble_execute(self._protocol.build_reset_oil()):
@@ -1699,6 +1950,15 @@ class ScentDiffuserDevice:
         if not self._ble_address:
             return False
         proto = self._protocol
+        if await self.is_ak_cy():
+            async with self._cy_edit_lock:
+                cmd = proto.build_fan(on)
+                if not await self._ble_execute(cmd):
+                    raise self._unreachable()
+                proto.note_cy_fan(cmd[3])
+            self._state.fan = on
+            self._notify_state_changed()
+            return True
         if isinstance(proto, (AromaLinkBleProtocol, ScentMarketingAkProtocol, AromelyAroMaxProtocol, AftAromaProtocol)):
             cmd = proto.build_fan(on)
             if await self._ble_execute(cmd):
@@ -1832,6 +2092,10 @@ class ScentDiffuserDevice:
         """
         if not isinstance(self._protocol, ScentMarketingAkProtocol):
             return False
+        if await self.is_ak_cy():
+            return await self._cy_edit(
+                enabled=enabled, clear_stop=enabled and not self.supports_fan,
+            )
         if not self._protocol.is_v3:
             return await self.set_power(enabled)
         self._state.schedule_enabled = enabled
@@ -1852,6 +2116,8 @@ class ScentDiffuserDevice:
         """
         if not isinstance(self._protocol, ScentMarketingAkProtocol):
             return False
+        if await self.is_ak_cy():
+            return await self._cy_edit(level=int(intensity), custom_mode=False)
         # Clamp to the firmware-accepted range. V2 caps at 10, V3 at 20.
         max_value = 20 if self._protocol.is_v3 else (self._protocol.v2_max_grade or 10)
         clamped = max(0, min(max_value, int(intensity)))
@@ -2027,6 +2293,8 @@ class ScentDiffuserDevice:
         """
         if not isinstance(self._protocol, ScentMarketingAkProtocol):
             return False
+        if await self.is_ak_cy():
+            return await self._cy_edit(custom_mode=custom)
         if not self.schedule_modes_supported:
             return False
         self._state.schedule_custom_mode = custom
@@ -2041,6 +2309,8 @@ class ScentDiffuserDevice:
             return await self._set_ai_diffuser_active_slot(run_seconds=seconds)
         if self.schedule_slot_count > 1:
             return await self._set_aromely_active_slot(run_seconds=seconds)
+        if await self.is_ak_cy():
+            return await self._cy_edit(work_seconds=seconds, custom_mode=True)
         self.require_schedule_read()
         self.require_app_mode()
         previous = self._state.work_seconds
@@ -2058,6 +2328,8 @@ class ScentDiffuserDevice:
             return await self._set_ai_diffuser_active_slot(pause_seconds=seconds)
         if self.schedule_slot_count > 1:
             return await self._set_aromely_active_slot(pause_seconds=seconds)
+        if await self.is_ak_cy():
+            return await self._cy_edit(pause_seconds=seconds, custom_mode=True)
         self.require_schedule_read()
         self.require_app_mode()
         previous = self._state.pause_seconds
@@ -2069,15 +2341,22 @@ class ScentDiffuserDevice:
         return False
 
     async def set_schedule_window(
-        self, start_hour: int, start_minute: int, end_hour: int, end_minute: int,
+        self,
+        *,
+        start: tuple[int, int] | None = None,
+        end: tuple[int, int] | None = None,
     ) -> bool:
-        """Move the schedule window and keep everything else as read.
+        """Move the start and/or end time and keep everything else as read.
 
         The Start/End Time entities used to go through `set_schedule`,
         which writes every day in Custom mode: a time edit turned a
         Mon-Fri week into every day, and switched an AK unit running a
         Level from the device table to Custom.
         """
+        if await self.is_ak_cy():
+            return await self._cy_edit(start=start, end=end)
+        start_hour, start_minute = start or (self._state.start_hour, self._state.start_minute)
+        end_hour, end_minute = end or (self._state.end_hour, self._state.end_minute)
         if isinstance(self._protocol, AiDiffuserProtocol):
             return await self._set_ai_diffuser_active_slot(
                 start_minute=start_hour * 60 + start_minute,
@@ -2104,15 +2383,29 @@ class ScentDiffuserDevice:
     async def set_schedule(
         self,
         weekday_mask: int,
-        start_hour: int,
-        start_minute: int,
-        end_hour: int,
-        end_minute: int,
-        work_seconds: int,
-        pause_seconds: int,
+        start_hour: int | None,
+        start_minute: int | None,
+        end_hour: int | None,
+        end_minute: int | None,
+        work_seconds: int | None,
+        pause_seconds: int | None,
         enabled: bool | None = None,
     ) -> bool:
-        """Set a full schedule on the device."""
+        """Set a full schedule on the device.
+
+        Only a CY unit takes None, for a field that stays as it is.
+        """
+        if await self.is_ak_cy():
+            durations_given = work_seconds is not None or pause_seconds is not None
+            return await self._cy_edit(
+                weekday_mask=ak_day_mask(weekday_mask),
+                start=None if start_hour is None else (start_hour, start_minute),
+                end=None if end_hour is None else (end_hour, end_minute),
+                work_seconds=work_seconds,
+                pause_seconds=pause_seconds,
+                custom_mode=True if durations_given else None,
+                enabled=enabled,
+            )
         if self.schedule_slot_count > 1:
             # The schedule in use: record and, if asked, its enable flag.
             changes: dict = {
@@ -2591,6 +2884,9 @@ class ScentDiffuserDevice:
 
     async def async_set_oil_level(self, level: float) -> None:
         """Refill: set the oil now in the bottle (Oil Level number)."""
+        if await self.is_ak_cy():
+            await self._cy_set_oil(level)
+            return
         if not isinstance(self._protocol, AiDiffuserProtocol):
             raise HomeAssistantError("Setting the oil level isn't supported on this device")
         written = self._protocol.oil_capacity is not None and await self._ai_write_oil(level)
@@ -2870,6 +3166,14 @@ class ScentDiffuserDevice:
             return
         if self._momentary_task is not None and not self._momentary_task.done():
             return
+        # Nothing changes on a CY unit outside its windows, and a login may
+        # make it beep: leave it alone at night. Its ticks come more often
+        # than its reads, so one that is due waits for the window to open.
+        if self._ak_cy and (
+            (self._ble_full_refresh_ts is not None and not self.refresh_overdue)
+            or not self._protocol.cy_in_window(datetime.now())
+        ):
+            return
         # A unit that is switched off or out of range is not an error
         # worth a warning every interval — skip until HA sees it again.
         # An already open link needs no advertisement to be reused.
@@ -2895,6 +3199,21 @@ class ScentDiffuserDevice:
             # Keep a newer refresh's start time if this one went stale.
             if self._periodic_refresh_ts == started:
                 self._periodic_refresh_ts = None
+
+    @property
+    def refresh_tick(self) -> int:
+        """Seconds between two checks whether a timed refresh is due."""
+        if self._ak_cy:
+            return min(self.refresh_interval, AK_CY_REFRESH_TICK_SECONDS)
+        return self.refresh_interval
+
+    @property
+    def refresh_overdue(self) -> bool:
+        """True if the last full read is a refresh interval old."""
+        last = self._ble_full_refresh_ts
+        # Half a tick of slack, or timer jitter would cost a whole tick.
+        due = self.refresh_interval - self.refresh_tick / 2
+        return last is not None and asyncio.get_event_loop().time() - last >= due
 
     @property
     def needs_initial_refresh(self) -> bool:
@@ -3153,6 +3472,13 @@ class ScentDiffuserDevice:
 
     async def async_full_refresh(self) -> None:
         """Read the whole device state back (AI-Diffuser Refresh button)."""
+        if await self.is_ak_cy():
+            async with self._cy_edit_lock:
+                if not await self._cy_relogin():
+                    raise HomeAssistantError(
+                        f"Could not reach {self._ble_name} over Bluetooth" + self._last_seen_hint()
+                    )
+            return
         if not isinstance(self._protocol, AiDiffuserProtocol):
             await self.refresh_state()
             return
