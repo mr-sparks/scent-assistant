@@ -52,7 +52,7 @@
       },
       "aiot_bind": {
         "title": "Aroma IOT — bind {name} to Home Assistant",
-        "description": "Home Assistant can only control this unit after logging in, and a unit that was never paired accepts a login only once it has been bound to a set of credentials.\n\n**Warning:** binding {name} to Home Assistant locks out the Aroma IOT app — the app can no longer log in, and no way to reset the binding is known. Only tick the box if you will not use the app with this unit.\n\nIf this unit was bound to Home Assistant before, leave the box unticked and enter its ID and code instead (they are in the integration's diagnostics download).",
+        "description": "Home Assistant can only control this unit after logging in, and a unit that was never paired accepts a login only once it has been bound to a set of credentials.\n\n**Warning:** binding {name} to Home Assistant locks out the Aroma IOT app — the app can no longer log in, and no way to reset the binding is known. Only tick the box if you will not use the app with this unit.\n\nIf this unit was bound to Home Assistant before, leave the box unticked and enter its ID and code instead (they are stored in `.storage/core.config_entries` in your Home Assistant configuration folder).",
         "data": {
           "bind": "Bind this unit to Home Assistant (locks out the Aroma IOT app)",
           "aiot_nid": "Existing ID (optional)",
@@ -68,7 +68,7 @@
       "probe_failed": "Could not connect to the selected device to identify it. Make sure it is powered on and in range of a Bluetooth adapter or proxy that can connect (passive proxies such as Shelly cannot), then try again.",
       "invalid_pin": "The PIN must be digits only (up to 6)",
       "aiot_bind_required": "This unit isn't bound to Home Assistant yet. Tick the box to bind it, or enter the ID and code it was bound with.",
-      "aiot_invalid_credentials": "The unit refused this ID and code. The ID is digits only; both are in the diagnostics download of the entry that bound it."
+      "aiot_invalid_credentials": "The unit refused this ID and code. The ID is digits only; both are stored in .storage/core.config_entries of the Home Assistant that bound it."
     },
     "abort": {
       "already_configured": "Device is already configured",

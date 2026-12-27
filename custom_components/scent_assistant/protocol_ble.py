@@ -71,7 +71,7 @@ from .const import (
     AFT_CMD_WORK_MODE_INFO, AFT_CMD_CHECK_PIN, AFT_DEFAULT_PIN,
     AFT_SLOT_COUNT, AFT_DURATION_STEP,
     SCENT_TECH_WEEKDAY_ANY,
-    AIOT_MFR_IDS, AIOT_CMD_BIND, AIOT_CMD_LOGIN, AIOT_CMD_WRITE_TIMER,
+    AIOT_MFR_ID, AIOT_CMD_BIND, AIOT_CMD_LOGIN, AIOT_CMD_WRITE_TIMER,
     AIOT_RESP_HELLO, AIOT_RESP_BIND, AIOT_RESP_LOGIN, AIOT_RESP_WRITE_TIMER,
     AIOT_RESP_CONTROL, AIOT_RESP_STATE_BATTERY,
     AIOT_ACK_HELLO, AIOT_ACK_STATE_MAINS, AIOT_ACK_STATE_BATTERY,
@@ -4049,6 +4049,7 @@ class AromaIotProtocol(ScentTechProtocol):
         self._nid = nid
         self._code = code
         self.logged_in = False
+        self._login_result: int | None = None
 
     # -- session -----------------------------------------------------------
 
@@ -4071,13 +4072,21 @@ class AromaIotProtocol(ScentTechProtocol):
         payload = self._credentials()
         return self._frame(AIOT_CMD_BIND, payload) if payload else None
 
+    def command_hex(self, data: bytes) -> str:
+        """Hex of a sent frame for diagnostics, credentials masked."""
+        if len(data) > 4 and data[3] in (AIOT_CMD_BIND, AIOT_CMD_LOGIN):
+            return data[:4].hex() + "xx" * (len(data) - 4)
+        return data.hex()
+
     def reset_session(self) -> None:
         self.logged_in = False
+        self._login_result = None
         self._rx_buffer.clear()
 
     @property
-    def session_ready(self) -> bool:
-        return self.logged_in
+    def session_answered(self) -> bool:
+        """True once the unit has replied to a login, accepted or not."""
+        return self._login_result is not None
 
     def build_session_frames(self, password: str | None) -> list[bytes]:
         """Log in straight away; the 0x20 greeting may never come after a
@@ -4115,9 +4124,11 @@ class AromaIotProtocol(ScentTechProtocol):
                 result["bind_result"] = payload[0]
             elif command == AIOT_RESP_LOGIN and payload:
                 result["login_result"] = payload[0]
+                repeated = payload[0] == self._login_result
+                self._login_result = payload[0]
                 self.logged_in = payload[0] == 0
                 result["password_required"] = not self.logged_in
-                if not self.logged_in:
+                if not self.logged_in and not repeated:
                     _LOGGER.warning(
                         "Aroma IOT: login refused (code %d) — the unit isn't bound to "
                         "Home Assistant's credentials; re-add it to bind it", payload[0],
@@ -4312,7 +4323,7 @@ def detect_device_type(
     if _detect_aft_aroma(advertisement_data):
         return DeviceType.AFT_AROMA
     mfr_data = getattr(advertisement_data, "manufacturer_data", None) or {}
-    if any(mid in mfr_data for mid in AIOT_MFR_IDS):
+    if AIOT_MFR_ID in mfr_data:
         return DeviceType.AROMA_IOT
 
     if _detect_aromely(advertisement_data):

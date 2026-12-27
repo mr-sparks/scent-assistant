@@ -108,6 +108,9 @@ class ScentDiffuserConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self._selected_gw_password: str | None = None
         self._selected_aft_pin: int | None = None
         self._selected_aiot_credentials: tuple[str, str] | None = None
+        # Generated once per flow, so a retry after a lost reply logs in with
+        # the pair the unit may already be bound to.
+        self._aiot_new_credentials: tuple[str, str] | None = None
 
     @staticmethod
     def async_get_options_flow(
@@ -210,8 +213,12 @@ class ScentDiffuserConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 errors["base"] = "aiot_invalid_credentials"
             else:
                 if not existing:
-                    nid = str(secrets.randbelow(9 * 10**8) + 10**8)
-                    code = secrets.token_hex(16)
+                    if self._aiot_new_credentials is None:
+                        self._aiot_new_credentials = (
+                            str(secrets.randbelow(9 * 10**8) + 10**8),
+                            secrets.token_hex(16),
+                        )
+                    nid, code = self._aiot_new_credentials
                 outcome = await self._aiot_login_probe(
                     nid, code, allow_bind=bool(user_input.get("bind")) and not existing,
                 )
@@ -242,7 +249,9 @@ class ScentDiffuserConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         Returns "logged_in", "bound", "refused" (unbound and not allowed to
         bind, or wrong credentials), "already_bound" (bind refused: the unit
-        belongs to other credentials) or "no_reply".
+        belongs to other credentials) or "no_reply". Once the unit has
+        accepted a bind the result is "bound" whatever happens next, so the
+        credentials are never thrown away.
         """
         address = self._selected_ble_address
         ble_device = async_ble_device_from_address(self.hass, address, connectable=True)
@@ -266,6 +275,7 @@ class ScentDiffuserConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 return None
 
         client = None
+        bound = False
         try:
             client = await establish_connection(
                 BleakClient, ble_device, self._selected_ble_name or address,
@@ -285,11 +295,15 @@ class ScentDiffuserConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             if bind != 0:
                 _LOGGER.warning("Aroma IOT %s refused binding (code %d)", address, bind)
                 return "already_bound"
-            login = await _ask(proto.build_login(), "login")
-            return "bound" if login == 0 else "no_reply"
+            bound = True
+            if await _ask(proto.build_login(), "login") != 0:
+                _LOGGER.warning(
+                    "Aroma IOT %s accepted the binding but did not confirm the login", address,
+                )
+            return "bound"
         except (BleakError, asyncio.TimeoutError, OSError) as err:
             _LOGGER.warning("Aroma IOT login probe of %s failed: %s", address, err)
-            return "no_reply"
+            return "bound" if bound else "no_reply"
         finally:
             if client is not None:
                 try:

@@ -457,7 +457,7 @@ AFT_DURATION_STEP = 5       # work/pause are sent in 5-second units (one byte)
 # rejects timer writes (84 01). The official app gets id + code from its
 # cloud; binding with HA's own pair locks that app out, so it is an
 # explicit opt-in in the config flow.
-AIOT_MFR_IDS = (0x4D54, 0x544D)     # "TM"; payload = ASCII type code
+AIOT_MFR_ID = 0x4D54                # "TM"; payload = ASCII type code
 AIOT_NAME_PREFIX = "TMSJ"
 AIOT_CMD_BIND = 0x01                # u16 len, nid ASCII, u16 len, code ASCII -> 0x81
 AIOT_CMD_LOGIN = 0x02               # same payload -> 0x82 (data[0] == 0: OK)

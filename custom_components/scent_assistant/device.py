@@ -150,6 +150,8 @@ class ScentDiffuserDevice:
         # Trace ring-buffer for the diagnostics download.
         self._recent_notifications: list[str] = []
         self._recent_commands: list[str] = []
+        # Referenced until done, so a pending reply isn't garbage-collected.
+        self._reply_tasks: set[asyncio.Task] = set()
         # Both directions in arrival order with wall-clock time, so a
         # diagnostics download shows what the device answered to which
         # write (#22's fan flicker couldn't be ordered without it).
@@ -921,14 +923,14 @@ class ScentDiffuserDevice:
                             await asyncio.sleep(0.5 if frame[3] in (0x09, 0x51) else 0.25)
                         # Aroma IOT acks commands sent before its login
                         # completes but ignores them, so wait for it.
-                        if hasattr(self._protocol, "session_ready"):
+                        if hasattr(self._protocol, "session_answered"):
                             for _ in range(40):
-                                if self._protocol.session_ready:
+                                if self._protocol.session_answered:
                                     break
                                 await asyncio.sleep(0.2)
                             else:
                                 _LOGGER.warning(
-                                    "%s: no login within 8 s — commands will be ignored",
+                                    "%s: no login reply within 8 s — commands will be ignored",
                                     self._ble_name,
                                 )
                     except (BleakError, asyncio.TimeoutError, OSError) as err:
@@ -1184,10 +1186,13 @@ class ScentDiffuserDevice:
             return False
         chunks = self._protocol.wire_chunks(data) if data else []
         if chunks:
-            self._recent_commands.append(data.hex())
+            # Login frames carry credentials; the protocol masks them.
+            mask = getattr(self._protocol, "command_hex", None)
+            command_hex = mask(data) if mask else data.hex()
+            self._recent_commands.append(command_hex)
             if len(self._recent_commands) > 10:
                 del self._recent_commands[0]
-            self._log_frame("->", data.hex())
+            self._log_frame("->", command_hex)
         with_response = self._write_needs_response()
         for chunk in chunks:
             await self._ble_client.write_gatt_char(
@@ -1276,7 +1281,9 @@ class ScentDiffuserDevice:
         # and pushed state).
         replies = updates.pop("reply_frames", None)
         if replies:
-            asyncio.ensure_future(self._send_replies(replies))
+            task = asyncio.ensure_future(self._send_replies(replies))
+            self._reply_tasks.add(task)
+            task.add_done_callback(self._reply_tasks.discard)
         if "nack" in updates:
             self._ble_nack_seq += 1
             self._ble_nacks[updates["nack"]] = self._ble_nack_seq
