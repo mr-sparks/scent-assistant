@@ -35,7 +35,7 @@ async def async_setup_entry(
         entities.append(ResetOilButton(device, entry))
     # Scent Tech is not polled (every connect beeps), so schedules changed
     # in the official app only show up after a manual read.
-    if device.device_type == DeviceType.SCENT_TECH:
+    if device.device_type in (DeviceType.SCENT_TECH, DeviceType.AROMA_IOT):
         entities.append(RefreshSchedulesButton(device, entry))
     # AI-Diffuser polls status and oil only; Refresh re-reads everything.
     if device.device_type == DeviceType.AI_DIFFUSER:

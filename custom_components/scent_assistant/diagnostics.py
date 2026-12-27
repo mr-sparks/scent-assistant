@@ -20,12 +20,15 @@ from .const import (
     CONF_CLOUD_USERNAME,
     CONF_GW_PASSWORD,
     CONF_AFT_PIN,
+    CONF_AIOT_NID,
+    CONF_AIOT_CODE,
 )
 from .device import ScentDiffuserDevice
 
 TO_REDACT = {
     CONF_BLE_ADDRESS, CONF_CLOUD_USERNAME, CONF_CLOUD_PASSWORD,
     CONF_GW_PASSWORD, CONF_AFT_PIN, "mac_from_adv",
+    CONF_AIOT_NID, CONF_AIOT_CODE,
 }
 
 

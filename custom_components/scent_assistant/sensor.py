@@ -82,6 +82,12 @@ async def async_setup_entry(
     if device.device_type == DeviceType.AFT_AROMA:
         entities.append(DiffuserOilSensor(device, entry))
 
+    # Aroma IOT battery models push battery % (and oil % on models that
+    # measure it) in their 0x22 state.
+    if device.device_type == DeviceType.AROMA_IOT:
+        entities.append(DiffuserBatterySensor(device, entry))
+        entities.append(DiffuserOilSensor(device, entry))
+
     if device.device_type in SCENT_MARKETING_TYPES:
         entities.append(DiffuserDetectionDiagnostic(device, entry))
 
