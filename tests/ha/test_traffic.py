@@ -1,5 +1,6 @@
 """Device traffic and discovery inside a real Home Assistant core."""
 import asyncio
+from unittest.mock import AsyncMock
 
 from bleak.backends.device import BLEDevice
 from bleak.backends.scanner import AdvertisementData
@@ -9,7 +10,7 @@ from homeassistant.core import HomeAssistant
 from custom_components.scent_assistant.const import DOMAIN, DeviceType
 from custom_components.scent_assistant.diagnostics import async_get_config_entry_diagnostics
 
-from helpers import make_entry, setup
+from helpers import entity_ids, make_entry, setup
 
 
 def service_info(name, address, service_uuids=(), manufacturer_data=None):
@@ -182,3 +183,32 @@ async def test_ak_v2_power_and_durations_go_through_the_schedule(hass: HomeAssis
     diag = await async_get_config_entry_diagnostics(hass, entry)
     assert diag["device"]["ak_v2"]["custom_durations"] is True
     assert diag["device"]["ak_v2"]["max_grade"] == 4
+
+
+async def test_b05p_native_fragrance_select_uses_device_readback(hass: HomeAssistant):
+    entry = await setup(hass, make_entry(DeviceType.SCENT_TECH, 64, name="Scent-B05P-TEST"))
+    device = hass.data[DOMAIN][entry.entry_id]
+    selector, = [entity_id for entity_id in entity_ids(hass, entry)
+                 if entity_id.endswith("_active_fragrance")]
+
+    def report(flags):
+        body = bytearray(39)
+        body[4] = flags
+        device._on_ble_notification(0, bytearray(device._protocol._frame(0x21, body)))
+
+    async def send(frame):
+        assert frame.hex() == "55aa0407170100de5a"
+        report(0x41)
+        return True
+
+    device._ble_connect = AsyncMock(return_value=True)
+    device._ble_send = AsyncMock(side_effect=send)
+    report(0x01)
+    await hass.async_block_till_done()
+    assert hass.states.get(selector).state == "Left"
+
+    await hass.services.async_call(
+        "select", "select_option", {"entity_id": selector, "option": "Right"}, blocking=True,
+    )
+    assert hass.states.get(selector).state == "Right"
+    device._ble_send.assert_awaited_once()

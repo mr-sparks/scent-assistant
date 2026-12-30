@@ -53,6 +53,7 @@ async def async_get_config_entry_diagnostics(
         s = device.state
         state_snapshot = {
             "power": s.power,
+            "active_fragrance": s.active_fragrance,
             "phase": s.phase,
             "fan": s.fan,
             "has_fan": s.has_fan,

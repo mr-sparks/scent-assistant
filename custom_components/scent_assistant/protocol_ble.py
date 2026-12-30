@@ -63,6 +63,8 @@ from .const import (
     SCENT_TECH_RESP_STATE, SCENT_TECH_RESP_TIMERS,
     SCENT_TECH_RESP_WRITE_TIMER, SCENT_TECH_RESP_PW_QUERY,
     SCENT_TECH_RESP_PW_SUBMIT, SCENT_TECH_ACTION_POWER,
+    SCENT_TECH_ACTION_ATOMIZER, SCENT_TECH_ATOMIZERS,
+    SCENT_TECH_B05P_STATUS_SIZE, SCENT_TECH_B05P_RIGHT_MASK,
     SCENT_TECH_TIMER_RECORD_SIZE,
     AFT_SERVICE_UUID, AFT_CHAR_WRITE_UUID, AFT_CHAR_NOTIFY_UUID,
     AFT_ADV_SERVICE_UUIDS, AFT_HEADER_WRITE, AFT_HEADER_NOTIFY,
@@ -236,6 +238,7 @@ class DiffuserState:
     light_color_mode: bool | None = None
     color_brightness: int | None = None   # 0-100
     warm_brightness: int | None = None    # 20-255
+    active_fragrance: str | None = None  # Scent-B05P atomizer read-back
 
 
 @dataclass
@@ -2945,8 +2948,9 @@ class ScentTechProtocol(BleProtocol):
     write_char_uuid = SCENT_TECH_CHAR_UUID
     notify_char_uuid = SCENT_TECH_CHAR_UUID
 
-    def __init__(self) -> None:
+    def __init__(self, name: str | None = None) -> None:
         self._rx_buffer = bytearray()
+        self.dual_atomizer = bool(name and name.casefold().startswith("scent-b05p"))
 
     # -- framing -----------------------------------------------------------
 
@@ -2993,6 +2997,12 @@ class ScentTechProtocol(BleProtocol):
             SCENT_TECH_CMD_CONTROL,
             bytes((SCENT_TECH_ACTION_POWER, 0x01 if on else 0x00, 0x00)),
         )
+
+    def build_select_atomizer(self, option: str) -> bytes:
+        if not self.dual_atomizer:
+            raise ValueError("Atomizer selection is only supported on Scent-B05P")
+        side = SCENT_TECH_ATOMIZERS.index(option)
+        return self._frame(SCENT_TECH_CMD_CONTROL, bytes((SCENT_TECH_ACTION_ATOMIZER, side, 0)))
 
     def build_query(self) -> bytes:
         return self._frame(SCENT_TECH_CMD_READ_TIMERS)
@@ -3044,6 +3054,9 @@ class ScentTechProtocol(BleProtocol):
                 power = bool(payload[4] & 0x01)
                 result["power"] = power
                 result["phase"] = "idle" if power else "off"
+                if self.dual_atomizer and len(payload) == SCENT_TECH_B05P_STATUS_SIZE:
+                    side = int(bool(payload[4] & SCENT_TECH_B05P_RIGHT_MASK))
+                    result["active_fragrance"] = SCENT_TECH_ATOMIZERS[side]
             elif command == SCENT_TECH_RESP_PW_QUERY and payload:
                 result["password_required"] = payload[0] != 0
             elif command == SCENT_TECH_RESP_PW_SUBMIT and payload:
@@ -3988,7 +4001,7 @@ def get_protocol(
     elif device_type == DeviceType.AROMELY_ARO_MAX:
         return AromelyAroMaxProtocol(name)
     elif device_type == DeviceType.SCENT_TECH:
-        return ScentTechProtocol()
+        return ScentTechProtocol(name)
     elif device_type == DeviceType.AI_DIFFUSER:
         return AiDiffuserProtocol(mac=mac)
     elif device_type == DeviceType.AROMASOUND:
