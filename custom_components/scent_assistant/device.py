@@ -260,10 +260,11 @@ class ScentDiffuserDevice:
         # The last full read ended with no state read since setup.
         self._ble_full_refresh_unanswered = False
 
-        # Scent Tech timer writes are read-modify-write on one record, so
-        # they must not interleave; the events let a write wait for the
-        # device's 0x88 table and 0x94 acknowledgement.
+        # Serialize Scent Tech configuration writes with the timer table's
+        # read-modify-write sequence. The events are signalled by read-back.
         self._timer_write_lock = asyncio.Lock()
+        self._atomizer_reported = asyncio.Event()
+        self._atomizer_report_offset = -1
         # AI-Diffuser: whether the last connect sent the full read-back.
         self._ai_read_sent = False
         # AI-Diffuser oil tracking (see _ai_oil_guard): the level HA has
@@ -1257,6 +1258,11 @@ class ScentDiffuserDevice:
             changed = True
         if "fan" in updates:
             self._state.fan = updates["fan"]
+            changed = True
+        if "active_fragrance" in updates:
+            self._state.active_fragrance = updates["active_fragrance"]
+            self._atomizer_report_offset = updates["active_fragrance_frame_offset"]
+            self._atomizer_reported.set()
             changed = True
         # Aroma-Link 53 09 status 0 reads "idle" even while the unit is off.
         if "phase" in updates and not (updates["phase"] == "idle" and self._state.power is False):
@@ -2341,6 +2347,46 @@ class ScentDiffuserDevice:
             return success
 
         return False
+
+    @property
+    def supports_atomizer_selection(self) -> bool:
+        protocol = self._protocol
+        return isinstance(protocol, ScentTechProtocol) and protocol.dual_atomizer
+
+    async def set_active_fragrance(self, option: str) -> bool:
+        """Set the B05P atomizer and wait for a fresh matching status report."""
+        protocol = self._protocol
+        if not isinstance(protocol, ScentTechProtocol) or not protocol.dual_atomizer:
+            return False
+        command = protocol.build_select_atomizer(option)
+        async with self._timer_write_lock:
+            if not await self._ble_connect():
+                return False
+            # A buffered status may finish during the write. Confirm only
+            # with a frame that starts at or after this point.
+            response_floor = protocol.rx_offset
+            self._atomizer_reported.clear()
+            try:
+                if not await self._ble_send(command):
+                    return False
+            except (BleakError, TimeoutError, OSError) as err:
+                _LOGGER.warning("Scent Tech head write failed on %s: %s", self._ble_name, err)
+                self._ble_last_failure_ts = asyncio.get_running_loop().time()
+                async with self._ble_lock:
+                    await self._teardown_ble_client(reason="write-failure")
+                return False
+            try:
+                async with asyncio.timeout(SCENT_TECH_REPLY_TIMEOUT):
+                    while not (
+                        self._atomizer_reported.is_set()
+                        and self._atomizer_report_offset >= response_floor
+                        and self._state.active_fragrance == option
+                    ):
+                        self._atomizer_reported.clear()
+                        await self._atomizer_reported.wait()
+            except TimeoutError:
+                return False
+            return True
 
     async def set_timer_slot(self, slot: int, **changes) -> bool:
         """Change fields of one Scent Tech timer record on the device.

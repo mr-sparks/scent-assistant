@@ -12,7 +12,9 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from .capability_entity import add_when_present
 from homeassistant.exceptions import HomeAssistantError
 
-from .const import AROMASOUND_MIST_TIMERS, DOMAIN, SCENT_TECH_WEEKDAY_ANY, DeviceType
+from .const import (
+    AROMASOUND_MIST_TIMERS, DOMAIN, SCENT_TECH_ATOMIZERS, SCENT_TECH_WEEKDAY_ANY, DeviceType,
+)
 from .device import ScentDiffuserDevice
 from .timer_entity import TIMER_SLOTS, ScentTechTimerEntity, timer_slots_for
 
@@ -64,6 +66,8 @@ async def async_setup_entry(
         entities.append(ScheduleModeSelect(device, entry))
     if device.device_type == DeviceType.SCENT_TECH:
         entities.extend(ScentTechTimerDays(device, slot) for slot in TIMER_SLOTS)
+        if device.supports_atomizer_selection:
+            entities.append(ActiveFragranceSelect(device))
     # AI-Diffuser: the app's six "Modes"; Aromely multi-schedule units: the
     # app's five settings.
     if device.device_type in (DeviceType.AI_DIFFUSER, DeviceType.AROMELY_ARO_MAX):
@@ -162,6 +166,36 @@ class DiffuserRadarModeSelect(SelectEntity):
 
     async def async_select_option(self, option: str) -> None:
         await self._device.set_radar_mode(option == RADAR_MODES[1])
+
+
+class ActiveFragranceSelect(SelectEntity):
+    """The selected fragrance on a Scent Tech B05P."""
+
+    _attr_has_entity_name = True
+    _attr_name = "Active fragrance"
+    _attr_options = list(SCENT_TECH_ATOMIZERS)
+    _attr_icon = "mdi:spray"
+
+    def __init__(self, device: ScentDiffuserDevice) -> None:
+        self._device = device
+        self._attr_unique_id = f"{device.unique_id}_active_fragrance"
+        self._attr_device_info = device.device_info
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        self.async_on_remove(self._device.register_state_callback(self.async_write_ha_state))
+
+    @property
+    def current_option(self) -> str | None:
+        return self._device.state.active_fragrance
+
+    @property
+    def available(self) -> bool:
+        return self._device.available
+
+    async def async_select_option(self, option: str) -> None:
+        if not await self._device.set_active_fragrance(option):
+            raise HomeAssistantError("The diffuser did not confirm the selected fragrance.")
 
 
 class ScentTechTimerDays(ScentTechTimerEntity, SelectEntity):

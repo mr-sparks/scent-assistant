@@ -266,6 +266,10 @@ SCENT_TECH_RESP_PW_SUBMIT = 0xC8
 # Scent Tech live log: fan 0x11 / lock 0x10), so they stay out until a
 # unit confirms which applies to it.
 SCENT_TECH_ACTION_POWER = 0x12
+SCENT_TECH_ACTION_ATOMIZER = 0x17
+SCENT_TECH_ATOMIZERS = ("Left", "Right")
+SCENT_TECH_B05P_STATUS_SIZE = 39
+SCENT_TECH_B05P_RIGHT_MASK = 0x40  # status payload byte 4
 
 SCENT_TECH_TIMER_RECORD_SIZE = 16
 SCENT_TECH_TIMER_SLOTS = 5
