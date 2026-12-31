@@ -2950,6 +2950,7 @@ class ScentTechProtocol(BleProtocol):
 
     def __init__(self, name: str | None = None) -> None:
         self._rx_buffer = bytearray()
+        self._rx_offset = 0
         self.dual_atomizer = bool(name and name.casefold().startswith("scent-b05p"))
 
     # -- framing -----------------------------------------------------------
@@ -2959,15 +2960,21 @@ class ScentTechProtocol(BleProtocol):
         body = SCENT_TECH_HEADER + bytes((len(data) + 1, command)) + data
         return body + bytes(((-sum(body)) & 0xFF, SCENT_TECH_TRAILER))
 
-    def _feed(self, data: bytes) -> list[bytes]:
-        """Append a notification and return every complete, valid frame.
+    @property
+    def rx_offset(self) -> int:
+        """Return the byte offset of the next incoming notification."""
+        return self._rx_offset
+
+    def _feed(self, data: bytes) -> list[tuple[int, bytes]]:
+        """Append a notification and return valid frames with their start offsets.
 
         LEN gives the frame size up front, so a reply split across
         notifications (the 0x88 timer table is 88 bytes) is held until
         the rest arrives.
         """
         self._rx_buffer.extend(data)
-        frames: list[bytes] = []
+        self._rx_offset += len(data)
+        frames: list[tuple[int, bytes]] = []
         while True:
             start = self._rx_buffer.find(SCENT_TECH_HEADER)
             if start < 0:
@@ -2983,12 +2990,13 @@ class ScentTechProtocol(BleProtocol):
             size = self._rx_buffer[2] + 5
             if len(self._rx_buffer) < size:
                 return frames
+            frame_offset = self._rx_offset - len(self._rx_buffer)
             frame = bytes(self._rx_buffer[:size])
             del self._rx_buffer[:size]
             if frame[-1] != SCENT_TECH_TRAILER or sum(frame[:-1]) & 0xFF:
                 _LOGGER.debug("Scent Tech: dropping invalid frame %s", frame.hex())
                 continue
-            frames.append(frame)
+            frames.append((frame_offset, frame))
 
     # -- TX ----------------------------------------------------------------
 
@@ -3043,7 +3051,7 @@ class ScentTechProtocol(BleProtocol):
 
     def parse_notification(self, data: bytes) -> dict:
         result: dict = {}
-        for frame in self._feed(bytes(data)):
+        for frame_offset, frame in self._feed(bytes(data)):
             command = frame[3]
             payload = frame[4:-2]
             if command == SCENT_TECH_RESP_TIMERS:
@@ -3057,6 +3065,7 @@ class ScentTechProtocol(BleProtocol):
                 if self.dual_atomizer and len(payload) == SCENT_TECH_B05P_STATUS_SIZE:
                     side = int(bool(payload[4] & SCENT_TECH_B05P_RIGHT_MASK))
                     result["active_fragrance"] = SCENT_TECH_ATOMIZERS[side]
+                    result["active_fragrance_frame_offset"] = frame_offset
             elif command == SCENT_TECH_RESP_PW_QUERY and payload:
                 result["password_required"] = payload[0] != 0
             elif command == SCENT_TECH_RESP_PW_SUBMIT and payload:

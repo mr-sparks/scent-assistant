@@ -44,6 +44,7 @@ class ScentTechAtomizerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.protocol.parse_notification(frame[:20]), {})
         self.assertEqual(self.protocol.parse_notification(frame[20:]), {
             "power": False, "phase": "off", "active_fragrance": "Right",
+            "active_fragrance_frame_offset": 0,
         })
         self.assertEqual(self.protocol.parse_notification(
             self.protocol._frame(0x21, state_payload(False))
@@ -91,6 +92,32 @@ class ScentTechAtomizerTests(unittest.IsolatedAsyncioTestCase):
             await selector.async_select_option("Right")
         self.device._ble_send.assert_awaited_once()
         self.assertFalse(self.device._timer_write_lock.locked())
+
+    async def test_status_started_before_write_does_not_confirm_selection(self):
+        frame = self.protocol._frame(0x21, state_payload(True))
+        self.device._on_ble_notification(0, bytearray(frame[:20]))
+
+        async def send(command):
+            self.device._on_ble_notification(0, bytearray(frame[20:]))
+            self.notify(0x87, b"\x00")
+            return True
+
+        self.device._ble_send.side_effect = send
+        self.assertFalse(await self.device.set_active_fragrance("Right"))
+        self.assertEqual(self.device.state.active_fragrance, "Right")
+
+    async def test_fresh_status_after_stale_fragment_confirms_selection(self):
+        stale_frame = self.protocol._frame(0x21, state_payload(False))
+        fresh_frame = self.protocol._frame(0x21, state_payload(True))
+        self.device._on_ble_notification(0, bytearray(stale_frame[:1]))
+
+        async def send(command):
+            self.device._on_ble_notification(0, bytearray(stale_frame[1:] + fresh_frame[:20]))
+            self.device._on_ble_notification(0, bytearray(fresh_frame[20:]))
+            return True
+
+        self.device._ble_send.side_effect = send
+        self.assertTrue(await self.device.set_active_fragrance("Right"))
 
     async def test_unverified_model_does_not_expose_head_selection(self):
         device = make_device("Scent-B04P-TEST")
